@@ -414,7 +414,7 @@
         "modelHintList": "选择“自定义…”可输入列表中没有的模型 ID。",
         "refreshModels": "获取最新模型",
         "refreshingModels": "正在获取模型",
-        "modelsRefreshed": "找到 {count} 个模型。保存提供商设置即可保留这些模型。",
+        "modelsRefreshed": "找到 {count} 个模型。",
         "noModelsFound": "提供商未返回匹配的模型。你仍可手动输入模型 ID。",
         "refreshModelsFailed": "无法获取模型。",
         "modelHintDynamic": "只显示音频输入模型。转写使用 chat-completions，仅支持 mp3/wav 录音。",

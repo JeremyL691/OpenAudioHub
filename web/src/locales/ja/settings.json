@@ -414,7 +414,7 @@
         "modelHintList": "一覧にないモデル ID は「カスタム…」で入力できます。",
         "refreshModels": "最新のモデルを取得",
         "refreshingModels": "モデルを取得中",
-        "modelsRefreshed": "{count} 件のモデルが見つかりました。プロバイダー設定を保存すると保持されます。",
+        "modelsRefreshed": "{count} 件のモデルが見つかりました。",
         "noModelsFound": "該当するモデルはありませんでした。モデル ID は手動で入力できます。",
         "refreshModelsFailed": "モデルを取得できませんでした。",
         "modelHintDynamic": "音声入力対応モデルのみ表示されます。文字起こしは chat-completions を使用し、mp3/wav の録音のみ対応します。",
