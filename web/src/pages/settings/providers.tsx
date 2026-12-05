@@ -41,8 +41,6 @@ interface Preset {
     enhancementModel?: string;
     /** Official enhancement models offered in the dropdown. */
     enhancementModels?: string[];
-    /** Whether live models can also be fetched from the provider API with the user's API key. */
-    dynamicModels?: boolean;
     /** Placeholder of the model text field when typing a custom model. */
     modelPlaceholder?: string;
     keyPlaceholder: string;
@@ -84,7 +82,6 @@ export const PRESETS: Preset[] = [
             "gemini-2.5-flash-lite",
             "gemini-2.0-flash",
         ],
-        dynamicModels: true,
         keyPlaceholder: "AIza...",
         canTranscribe: true,
         canEnhance: true,
@@ -109,7 +106,6 @@ export const PRESETS: Preset[] = [
             "o4-mini",
             "o3",
         ],
-        dynamicModels: true,
         keyPlaceholder: "sk-...",
         canTranscribe: true,
         canEnhance: true,
@@ -119,7 +115,6 @@ export const PRESETS: Preset[] = [
         baseUrl: "https://api.elevenlabs.io/v1",
         model: "scribe_v2",
         models: ["scribe_v2", "scribe_v2_realtime", "scribe_v2_medical", "scribe_v1"],
-        dynamicModels: true,
         keyPlaceholder: "sk_...",
         canTranscribe: true,
         canEnhance: false,
@@ -143,7 +138,6 @@ export const PRESETS: Preset[] = [
             "deepseek-r1-distill-llama-70b",
             "qwen-qwq-32b",
         ],
-        dynamicModels: true,
         keyPlaceholder: "gsk_...",
         canTranscribe: true,
         canEnhance: true,
@@ -166,7 +160,6 @@ export const PRESETS: Preset[] = [
             "Qwen/Qwen2.5-72B-Instruct",
             "Qwen/Qwen2.5-7B-Instruct",
         ],
-        dynamicModels: true,
         keyPlaceholder: "sk-...",
         canTranscribe: true,
         canEnhance: true,
@@ -187,7 +180,6 @@ export const PRESETS: Preset[] = [
             "deepseek-ai/DeepSeek-R1",
             "Qwen/Qwen2.5-72B-Instruct-Turbo",
         ],
-        dynamicModels: true,
         keyPlaceholder: "...",
         canTranscribe: true,
         canEnhance: true,
@@ -213,7 +205,6 @@ export const PRESETS: Preset[] = [
             "anthropic/claude-sonnet-4",
             "deepseek/deepseek-chat-v3-0324",
         ],
-        dynamicModels: true,
         modelPlaceholder: DEFAULT_TRANSCRIBE_PLACEHOLDER,
         keyPlaceholder: "sk-or-...",
         canTranscribe: true,
@@ -225,7 +216,6 @@ export const PRESETS: Preset[] = [
         model: "deepseek-v4.1-flash",
         enhancementModel: "deepseek-v4.1-flash",
         enhancementModels: ["deepseek-v4.1-flash"],
-        dynamicModels: true,
         modelPlaceholder: "deepseek-v4.1-flash, gpt-4o-mini, etc.",
         keyPlaceholder: "sk-...",
         canTranscribe: false,
@@ -752,6 +742,9 @@ function ProviderDialog({ mode, existing, hasDefaultInColumn, onClose, onSaved }
             ? (existing.transcriptionModel ?? existing.defaultModel ?? "")
             : (existing.enhancementModel ?? existing.defaultModel ?? "")
         : "";
+    const storedModels = (
+        mode === "transcription" ? existing?.transcriptionModels : existing?.enhancementModels
+    ) ?? [];
 
     const [provider, setProvider] = useState(existing?.provider ?? "");
     const [apiKey, setApiKey] = useState("");
@@ -760,7 +753,8 @@ function ProviderDialog({ mode, existing, hasDefaultInColumn, onClose, onSaved }
     const [customModel, setCustomModel] = useState(() => {
         if (!existing || !initialModel) return false;
         const staticList = mode === "transcription" ? initialPreset?.models : initialPreset?.enhancementModels;
-        return Boolean(staticList && staticList.length > 0 && !staticList.includes(initialModel));
+        return !storedModels.includes(initialModel) &&
+            Boolean(staticList?.length && !staticList.includes(initialModel));
     });
     const [isDefault, setIsDefault] = useState(() => {
         if (existing) {
@@ -768,44 +762,52 @@ function ProviderDialog({ mode, existing, hasDefaultInColumn, onClose, onSaved }
         }
         return !hasDefaultInColumn;
     });
-    const [fetched, setFetched] = useState<{ id: string; name: string }[]>([]);
+    const [fetched, setFetched] = useState<string[]>([]);
+    const [refreshing, setRefreshing] = useState(false);
+    const [refreshResult, setRefreshResult] = useState<TestResult | null>(null);
     const [testing, setTesting] = useState(false);
     const [result, setResult] = useState<TestResult | null>(null);
     const [saving, setSaving] = useState(false);
 
     const availablePresets = PRESETS.filter((p) => (mode === "transcription" ? p.canTranscribe : p.canEnhance));
     const preset = presetFor(provider);
-    const dynamic = Boolean(preset?.dynamicModels);
     const keyText = apiKey.trim();
 
     const staticModels = mode === "transcription" ? preset?.models : preset?.enhancementModels;
 
-    // Fetch live model list from the provider's official API once an API key is typed.
-    useEffect(() => {
-        if (!dynamic || !keyText || !provider) return;
-        let alive = true;
-        const timer = window.setTimeout(() => {
-            api<{ models: { id: string; name: string }[] }>("/api/settings/ai/providers/models", {
+    const refreshModels = async () => {
+        setRefreshing(true);
+        setRefreshResult(null);
+        try {
+            const { models } = await api<{ models: { id: string }[] }>("/api/settings/ai/providers/models", {
                 method: "POST",
                 json: {
+                    id: existing?.id,
                     provider,
-                    apiKey: keyText,
-                    baseUrl: baseUrl.trim() || undefined,
+                    apiKey: keyText || undefined,
+                    baseUrl: baseUrl.trim(),
                     kind: mode === "transcription" ? "audio" : "chat",
+                    refresh: true,
                 },
-            })
-                .then((answer) => {
-                    if (alive) setFetched(answer.models);
-                })
-                .catch(() => {
-                    if (alive) setFetched([]);
-                });
-        }, 500);
-        return () => {
-            alive = false;
-            window.clearTimeout(timer);
-        };
-    }, [dynamic, provider, keyText, baseUrl, mode]);
+            });
+            setFetched(models.map(({ id }) => id));
+            setRefreshResult({
+                ok: true,
+                text: models.length
+                    ? t("settings.providers.modelsRefreshed", { count: models.length })
+                    : t("settings.providers.noModelsFound"),
+            });
+        } catch (err) {
+            setRefreshResult({ ok: false, text: errorMessage(err, t("settings.providers.refreshModelsFailed")) });
+        } finally {
+            setRefreshing(false);
+        }
+    };
+
+    const clearRefreshedModels = () => {
+        setFetched([]);
+        setRefreshResult(null);
+    };
 
     const pickProvider = (name: string) => {
         const next = presetFor(name);
@@ -815,7 +817,7 @@ function ProviderDialog({ mode, existing, hasDefaultInColumn, onClose, onSaved }
         setBaseUrl(next?.baseUrl ?? "");
         setModel(defaultForRole);
         setCustomModel(false);
-        setFetched([]);
+        clearRefreshedModels();
         setResult(null);
     };
 
@@ -861,10 +863,10 @@ function ProviderDialog({ mode, existing, hasDefaultInColumn, onClose, onSaved }
             const existingEnhList = existing?.enhancementModels ?? [];
 
             const nextTransList = isTrans
-                ? Array.from(new Set([chosenModel, ...existingTransList].filter(Boolean)))
+                ? Array.from(new Set([chosenModel, ...existingTransList, ...fetched].filter(Boolean)))
                 : existingTransList;
             const nextEnhList = !isTrans
-                ? Array.from(new Set([chosenModel, ...existingEnhList].filter(Boolean)))
+                ? Array.from(new Set([chosenModel, ...existingEnhList, ...fetched].filter(Boolean)))
                 : existingEnhList;
 
             const flags = {
@@ -898,17 +900,7 @@ function ProviderDialog({ mode, existing, hasDefaultInColumn, onClose, onSaved }
         }
     };
 
-    // Combine curated official preset models + live fetched models from the provider API.
-    const mergedModelIds = (() => {
-        const set = new Set<string>();
-        for (const id of staticModels ?? []) {
-            if (id) set.add(id);
-        }
-        for (const item of fetched) {
-            if (item.id) set.add(item.id);
-        }
-        return Array.from(set);
-    })();
+    const mergedModelIds = [...new Set([...(staticModels ?? []), ...storedModels, ...fetched])];
 
     const modelOptions: Option[] = (() => {
         if (!customModel && mergedModelIds.length > 0) {
@@ -924,7 +916,7 @@ function ProviderDialog({ mode, existing, hasDefaultInColumn, onClose, onSaved }
     const showList = modelOptions.length > 0;
     const modelHint = showList
         ? t("settings.providers.modelHintList")
-        : dynamic && !keyText
+        : provider && !existing && !keyText
           ? t("settings.providers.modelHintNeedKey")
           : undefined;
 
@@ -958,7 +950,7 @@ function ProviderDialog({ mode, existing, hasDefaultInColumn, onClose, onSaved }
                             id={`${ids}-provider`}
                             value={provider}
                             placeholder={t("settings.providers.selectProvider")}
-                            disabled={existing !== null}
+                            disabled={existing !== null || refreshing}
                             onValueChange={pickProvider}
                             options={availablePresets.map((p) => ({ value: p.name, label: p.name }))}
                             className="w-fit"
@@ -978,7 +970,11 @@ function ProviderDialog({ mode, existing, hasDefaultInColumn, onClose, onSaved }
                             placeholder={preset?.keyPlaceholder ?? t("settings.providers.apiKeyPlaceholder")}
                             value={apiKey}
                             className="h-9 font-mono text-sm sm:h-9"
-                            onChange={(e) => setApiKey(e.target.value)}
+                            disabled={refreshing}
+                            onChange={(e) => {
+                                setApiKey(e.target.value);
+                                clearRefreshedModels();
+                            }}
                         />
                     </StackedField>
 
@@ -990,7 +986,11 @@ function ProviderDialog({ mode, existing, hasDefaultInColumn, onClose, onSaved }
                             placeholder={preset?.baseUrl || t("settings.providers.baseUrlPlaceholder")}
                             value={baseUrl}
                             className="h-9 font-mono text-sm sm:h-9"
-                            onChange={(e) => setBaseUrl(e.target.value)}
+                            disabled={refreshing}
+                            onChange={(e) => {
+                                setBaseUrl(e.target.value);
+                                clearRefreshedModels();
+                            }}
                         />
                     </StackedField>
 
@@ -1032,6 +1032,22 @@ function ProviderDialog({ mode, existing, hasDefaultInColumn, onClose, onSaved }
                                 />
                             </>
                         )}
+                        <div className="flex flex-wrap items-center gap-3">
+                            <Button
+                                variant="secondary"
+                                className="px-3"
+                                disabled={refreshing || saving || !provider || (!existing && !keyText)}
+                                onClick={() => void refreshModels()}
+                            >
+                                {refreshing ? <Spinner label={t("settings.providers.refreshingModels")} /> : null}
+                                {t("settings.providers.refreshModels")}
+                            </Button>
+                            {refreshResult ? (
+                                <output className={cn("text-sm", refreshResult.ok ? "text-muted-foreground" : "text-destructive")}>
+                                    {refreshResult.text}
+                                </output>
+                            ) : null}
+                        </div>
                     </StackedField>
 
                     <div className="flex flex-wrap items-center gap-3">
@@ -1074,7 +1090,7 @@ function ProviderDialog({ mode, existing, hasDefaultInColumn, onClose, onSaved }
                     <Button variant="secondary" className="h-10 flex-1 sm:h-9" onClick={onClose}>
                         {t("common.action.cancel")}
                     </Button>
-                    <Button variant="primary" className="h-10 flex-1 sm:h-9" disabled={saving} onClick={() => void save()}>
+                    <Button variant="primary" className="h-10 flex-1 sm:h-9" disabled={saving || refreshing} onClick={() => void save()}>
                         {saving ? <Spinner label={t("settings.providers.saving")} /> : null}
                         {existing ? t("settings.providers.updateProvider") : t("settings.providers.addProvider")}
                     </Button>

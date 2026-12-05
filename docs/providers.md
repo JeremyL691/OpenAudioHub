@@ -81,7 +81,9 @@ If you do not enter a default model, OpenAudioHub uses these:
 
 Models with `whisper`, `asr`, `sensevoice`, `telespeech`, `transcribe`, `scribe`, `parakeet` or `speech` in their names are treated as transcription models.
 
-Set the models yourself if a provider changes its model names.
+In **Settings → Providers**, add or edit a provider and choose **Fetch latest models** next to the model field. An existing provider uses its saved API key unless you enter a replacement. Fetching adds matching models to the suggestions without changing the selected model. Save the provider to keep the additions.
+
+For a service or gateway that does not publish a model list, or if a model is not listed for your use case, you can still enter its model ID manually. Fetching does not send recordings or prompts.
 
 ## Ask AI
 

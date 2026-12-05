@@ -1,6 +1,8 @@
 //! AI provider settings (spec/ai.md: "Provider presets" and the provider endpoints).
 //! Google Gemini and ElevenLabs use their own APIs; every other preset is OpenAI-compatible.
 
+use std::collections::{BTreeMap, HashSet};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use axum::Json;
@@ -79,16 +81,46 @@ struct TestBody {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ModelsBody {
+    id: Option<String>,
     provider: Option<String>,
     api_key: Option<String>,
     base_url: Option<String>,
     kind: Option<String>,
+    #[serde(default)]
+    refresh: bool,
 }
 
 #[derive(Deserialize)]
 struct Listed {
     #[serde(default)]
     data: Vec<ListedModel>,
+}
+
+#[derive(Deserialize)]
+struct Catalog {
+    data: Vec<ListedModel>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiCatalog {
+    models: Vec<GeminiModel>,
+    next_page_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiModel {
+    name: String,
+    display_name: Option<String>,
+    #[serde(default)]
+    supported_generation_methods: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct ElevenModel {
+    model_id: String,
+    name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -593,7 +625,14 @@ async fn probe(
 }
 
 /// Lists models for the picker. Nothing is saved.
-async fn models(_user: CurrentUser, Json(body): Json<ModelsBody>) -> ApiResult<Json<Value>> {
+async fn models(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Json(body): Json<ModelsBody>,
+) -> ApiResult<Json<Value>> {
+    if body.refresh {
+        return refresh_models(&state, &user, body).await;
+    }
     let provider = non_empty(body.provider).ok_or_else(|| missing("provider"))?;
     let key = non_empty(body.api_key).ok_or_else(|| missing("apiKey"))?;
     let chat = body.kind.as_deref() == Some("chat");
@@ -646,6 +685,190 @@ async fn models(_user: CurrentUser, Json(body): Json<ModelsBody>) -> ApiResult<J
         audio_models(listed.data)
     };
     Ok(Json(json!({ "models": models })))
+}
+
+async fn refresh_models(
+    state: &AppState,
+    user: &CurrentUser,
+    body: ModelsBody,
+) -> ApiResult<Json<Value>> {
+    let stored = match non_empty(body.id) {
+        Some(id) => Some(
+            find(&state.db, &user.id, &id)
+                .await?
+                .ok_or_else(missing_provider)?,
+        ),
+        None => None,
+    };
+    let provider = stored
+        .as_ref()
+        .map(|row| row.provider.clone())
+        .or_else(|| non_empty(body.provider))
+        .ok_or_else(|| missing("provider"))?;
+    let key = match (non_empty(body.api_key), &stored) {
+        (Some(key), _) => key,
+        (None, Some(row)) => state
+            .config
+            .field_key
+            .decrypt(&row.api_key)
+            .map_err(AppError::internal)?,
+        (None, None) => return Err(missing("apiKey")),
+    };
+    let chat = body.kind.as_deref() == Some("chat");
+    if (chat && !can_enhance(&provider)) || (!chat && !can_transcribe(&provider)) {
+        return Ok(Json(json!({ "models": [] })));
+    }
+    let base = base_url(
+        match body.base_url {
+            Some(base) => non_empty(Some(base)),
+            None => stored.and_then(|row| row.base_url),
+        },
+        crate::ai::preset_named(&provider),
+    );
+    let invalid_base = || {
+        AppError::bad_request("INVALID_INPUT", "Invalid provider base URL")
+            .detail("field", "baseUrl")
+    };
+    if !reqwest::Url::parse(&base).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    }) {
+        return Err(invalid_base());
+    }
+    let base = if provider == "Google Gemini" {
+        crate::ai::gemini_base(&base).ok_or_else(invalid_base)?
+    } else {
+        base
+    };
+
+    let catalog = tokio::time::timeout(LIST_TIMEOUT, live_catalog(&provider, &base, &key, chat))
+        .await
+        .map_err(|_| listing_error(Upstream::Timeout))??;
+    let models: Vec<_> = catalog
+        .into_iter()
+        .map(|(id, name)| json!({ "id": id, "name": name }))
+        .collect();
+    Ok(Json(json!({ "models": models })))
+}
+
+async fn live_catalog(
+    provider: &str,
+    base: &str,
+    key: &str,
+    chat: bool,
+) -> ApiResult<BTreeMap<String, String>> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    let client = CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("HTTP client with fixed settings builds")
+    });
+    let url = format!("{base}/models");
+    let mut models = BTreeMap::new();
+    let mut add = |id: String, name: Option<String>| {
+        if !id.trim().is_empty() {
+            let name = name
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| id.clone());
+            models.entry(id).or_insert(name);
+        }
+    };
+    if provider == "Google Gemini" {
+        let mut url = reqwest::Url::parse(&url).map_err(|_| unreadable_catalog())?;
+        let mut token: Option<String> = None;
+        let mut seen = HashSet::new();
+        loop {
+            {
+                let mut query = url.query_pairs_mut();
+                query.clear().append_pair("pageSize", "1000");
+                if let Some(token) = &token {
+                    query.append_pair("pageToken", token);
+                }
+            }
+            let page: GeminiCatalog =
+                catalog_reply(client.get(url.clone()).header("x-goog-api-key", key)).await?;
+            for model in page.models {
+                let Some(id) = model.name.strip_prefix("models/") else {
+                    continue;
+                };
+                if !id.starts_with("gemini-") {
+                    continue;
+                }
+                let generates_content = model
+                    .supported_generation_methods
+                    .iter()
+                    .any(|method| method == "generateContent");
+                if (generates_content && eligible_chat_model(id) && !id.contains("image"))
+                    || (!chat && id.contains("transcribe"))
+                {
+                    add(id.to_owned(), model.display_name);
+                }
+            }
+            let Some(next) = page.next_page_token.filter(|t| !t.is_empty()) else {
+                break;
+            };
+            if !seen.insert(next.clone()) {
+                return Err(unreadable_catalog());
+            }
+            token = Some(next);
+        }
+    } else if provider == "ElevenLabs" {
+        let listed: Vec<ElevenModel> =
+            catalog_reply(client.get(&url).header("xi-api-key", key)).await?;
+        for model in listed {
+            if is_transcription_model(&model.model_id) {
+                add(model.model_id, model.name);
+            }
+        }
+    } else {
+        let request =
+            crate::ai::with_provider_headers(client.get(&url).bearer_auth(key), provider, base);
+        let listed: Catalog = catalog_reply(request).await?;
+        for model in listed.data {
+            let eligible = if chat {
+                eligible_chat_model(&model.id)
+            } else if provider == "OpenRouter" {
+                model
+                    .architecture
+                    .as_ref()
+                    .is_some_and(|a| a.input_modalities.iter().any(|m| m == "audio"))
+            } else {
+                is_transcription_model(&model.id)
+            };
+            if eligible {
+                add(model.id, model.name);
+            }
+        }
+    }
+    Ok(models)
+}
+
+fn eligible_chat_model(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    !is_transcription_model(&lower) && !EXCLUDED_CHAT_MODELS.iter().any(|word| lower.contains(word))
+}
+
+async fn catalog_reply<T: serde::de::DeserializeOwned>(
+    request: reqwest::RequestBuilder,
+) -> ApiResult<T> {
+    call(request, LIST_TIMEOUT)
+        .await
+        .map_err(listing_error)?
+        .json()
+        .await
+        .map_err(|_| unreadable_catalog())
+}
+
+fn unreadable_catalog() -> AppError {
+    AppError::new(
+        StatusCode::BAD_GATEWAY,
+        "AI_PROVIDER_API_ERROR",
+        "The provider sent an unreadable reply.",
+    )
 }
 
 // ---- upstream calls -------------------------------------------------------
@@ -1119,6 +1342,83 @@ async fn clear_default(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn live_gemini_catalog_follows_pages_and_filters_for_the_picker() {
+        use axum::extract::Query;
+        use axum::http::HeaderMap;
+
+        let upstream = Router::new().route(
+            "/v1beta/models",
+            get(|headers: HeaderMap, Query(query): Query<BTreeMap<String, String>>| async move {
+                assert_eq!(headers["x-goog-api-key"], "test-key");
+                Json(if query.contains_key("pageToken") {
+                    assert_eq!(query["pageToken"], "next+page");
+                    json!({"models": [
+                        {"name": "models/gemini-new-transcribe"},
+                        {"name": "models/gemini-new-image", "supportedGenerationMethods": ["generateContent"]},
+                        {"name": "models/gemini-new-embed", "supportedGenerationMethods": ["embedContent"]}
+                    ]})
+                } else {
+                    json!({"models": [
+                        {"name": "models/gemini-new-flash", "displayName": "New Flash",
+                         "supportedGenerationMethods": ["generateContent"]}
+                    ], "nextPageToken": "next+page"})
+                })
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1beta", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+        let chat = live_catalog("Google Gemini", &base, "test-key", true)
+            .await
+            .unwrap();
+        assert_eq!(
+            chat,
+            BTreeMap::from([("gemini-new-flash".into(), "New Flash".into())])
+        );
+        let audio = live_catalog("Google Gemini", &base, "test-key", false)
+            .await
+            .unwrap();
+        assert_eq!(
+            audio,
+            BTreeMap::from([
+                ("gemini-new-flash".into(), "New Flash".into()),
+                (
+                    "gemini-new-transcribe".into(),
+                    "gemini-new-transcribe".into()
+                ),
+            ])
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn live_elevenlabs_catalog_uses_native_auth_and_keeps_scribe_models() {
+        use axum::http::HeaderMap;
+
+        let upstream = Router::new().route(
+            "/v1/models",
+            get(|headers: HeaderMap| async move {
+                assert_eq!(headers["xi-api-key"], "test-key");
+                Json(json!([
+                    {"model_id": "eleven_multilingual_v2", "name": "Text to speech"},
+                    {"model_id": "scribe_v3", "name": "Scribe 3"}
+                ]))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+        let models = live_catalog("ElevenLabs", &base, "test-key", false)
+            .await
+            .unwrap();
+        assert_eq!(
+            models,
+            BTreeMap::from([("scribe_v3".into(), "Scribe 3".into())])
+        );
+        server.abort();
+    }
 
     #[test]
     fn masks_the_key_and_caps_the_length() {

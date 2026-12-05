@@ -393,6 +393,41 @@ test.describe("provider test endpoint", () => {
 });
 
 test.describe("provider model list", () => {
+    test("live refresh uses a saved provider's key and filters by capability", async () => {
+        const api = await user("ai-models-refresh");
+        const other = await user("ai-models-refresh-other");
+        const p = await addProvider(api);
+        const before = await fakeAiRequests("/models");
+        for (const [kind, expected] of [["audio", "fake-whisper-1"], ["chat", "fake-chat-1"]]) {
+            const res = await api.post("/api/settings/ai/providers/models", {
+                data: { id: p.id, refresh: true, kind },
+            });
+            expect(res.status()).toBe(200);
+            expect(await res.json()).toEqual({ models: [{ id: expected, name: expected }] });
+        }
+        const blocked = await other.post("/api/settings/ai/providers/models", {
+            data: { id: p.id, refresh: true },
+        });
+        expect(blocked.status()).toBe(404);
+        const lastSeq = before.at(-1)?.seq ?? 0;
+        const refreshed = (await fakeAiRequests("/models")).filter(({ seq }) => seq > lastSeq);
+        expect(refreshed).toHaveLength(2);
+        for (const request of refreshed) expect(request).toMatchObject({ headers: { authorization: "present" } });
+    });
+
+    test("live refresh reports upstream errors without exposing the key or response body", async () => {
+        const api = await user("ai-models-refresh-error");
+        const res = await api.post("/api/settings/ai/providers/models", {
+            data: { provider: "Custom", apiKey: KEY, baseUrl: fakeAiBaseUrl + "/missing", refresh: true },
+        });
+        expect(res.status()).toBe(502);
+        expect(await res.json()).toMatchObject({
+            code: "AI_PROVIDER_API_ERROR",
+            error: "The provider returned an error.",
+        });
+        expect(await res.text()).not.toContain(KEY);
+    });
+
     test("chat models come from the upstream, sorted and without excluded ids", async () => {
         const api = await user("ai-models-chat");
         const res = await api.post("/api/settings/ai/providers/models", {

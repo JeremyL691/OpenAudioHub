@@ -16,7 +16,7 @@ A preset is a built-in definition. A provider whose `provider` name equals a pre
 | Name | Default base URL | Default model | Transcription | Enhancement | Notes |
 | --- | --- | --- | --- | --- | --- |
 | `Google Gemini` | `https://generativelanguage.googleapis.com/v1beta` | `gemini-2.0-flash` | yes, native audio | yes, native API | Custom base URL override is supported (proxies and custom gateways append `/models/{model}:{action}`). Audio larger than 20 MB is automatically compressed with Opus. Lists audio models and chat models. |
-| `ElevenLabs` | `https://api.elevenlabs.io/v1` | `scribe_v2` | yes, Scribe | no | Model list is fixed: `scribe_v2`, `scribe_v1`. |
+| `ElevenLabs` | `https://api.elevenlabs.io/v1` | `scribe_v2` | yes, Scribe | no | Provides bundled Scribe suggestions and supports live model discovery. |
 | `OpenAI` | `https://api.openai.com/v1` | `whisper-1` | yes | yes | |
 | `Groq` | `https://api.groq.com/openai/v1` | `whisper-large-v3-turbo` | yes | yes | |
 | `Together AI` | `https://api.together.xyz/v1` | `openai/whisper-large-v3` | yes | yes | |
@@ -39,7 +39,7 @@ Other rules that apply to every provider:
 
 - API keys are stored encrypted. No endpoint returns a key, in full or masked. Provider objects have no key field.
 - Error text from the test endpoint has the key replaced by `***` before it is returned.
-- The models endpoint uses the key only for its single upstream call and does not store it. Its errors do not include provider text.
+- The models endpoint uses the key only to fetch the catalog and does not store it. Its errors do not include provider text.
 
 ---
 
@@ -250,14 +250,24 @@ Request body (JSON):
 
 | Field | Type | Required | Notes |
 | --- | --- | --- | --- |
-| `provider` | string | yes | |
-| `apiKey` | string | yes | Used for one upstream call. |
-| `baseUrl` | string | no | Defaults to the preset base URL, then `https://api.openai.com/v1`. |
+| `provider` | string | unless using `id` with `refresh` | |
+| `apiKey` | string | unless using `id` with `refresh` | Used to fetch the catalog. |
+| `baseUrl` | string | no | In refresh mode, omission uses the saved base URL, if available. An empty value uses the preset default. |
 | `kind` | `"audio"` or `"chat"` | no | Any value other than `"chat"` means `"audio"`. |
+| `refresh` | boolean | no | Defaults to `false`. Set to `true` to fetch the live catalog. |
+| `id` | string | no | With `refresh: true`, uses a provider owned by the caller. The saved provider name and key are used unless a replacement key is supplied. |
 
 Response: `200 OK` with `{ "models": [ { "id": "model-id", "name": "Model name" } ] }`.
 
-Rules:
+With `refresh: true`:
+
+- The server asks the configured provider's `/models` endpoint without following redirects. It uses the preset's base URL by default (the OpenAI base for a custom provider without a URL). It authenticates with `x-goog-api-key` for Gemini, `xi-api-key` for ElevenLabs, and Bearer auth for OpenAI-compatible services.
+- Gemini follows page tokens and offers Gemini models that support content generation, excluding specialized output and transcription models from chat. Dedicated Gemini transcription models can be offered for audio. ElevenLabs offers models recognizable as speech-to-text by ID.
+- OpenAI-compatible audio refresh uses transcription model IDs, except for OpenRouter, where the catalog must advertise audio input. Chat refresh excludes transcription and IDs containing `embed`, `rerank` or `tts`. Capability filters are suggestions, not guarantees; manual entry remains available.
+- The response contains unique IDs sorted by ID. If the provider cannot perform the requested role, it returns no models. The entire refresh has a 10-second timeout.
+- The settings picker merges the result with bundled and saved options without changing the selected model. The existing provider save request persists the list for that role.
+
+Without `refresh` (legacy picker behavior):
 
 - `audio` on `Google Gemini` returns the fixed list `gemini-3.5-transcribe`, `gemini-2.5-flash`, `gemini-2.5-pro`, `gemini-2.0-flash`, `gemini-1.5-flash`, `gemini-1.5-pro`. No upstream call.
 - `chat` on `Google Gemini` returns the fixed list `gemini-2.5-flash`, `gemini-2.5-pro`, `gemini-2.0-flash`, `gemini-1.5-flash`, `gemini-1.5-pro`. No upstream call.
@@ -272,7 +282,8 @@ Errors:
 | Status | Code | When |
 | --- | --- | --- |
 | 400 | `MISSING_REQUIRED_FIELD` | `provider` or `apiKey` is missing or blank. |
-| 400 | `INVALID_INPUT` | The base URL for ElevenLabs is invalid. |
+| 400 | `INVALID_INPUT` | The base URL is invalid for a live refresh or for ElevenLabs. |
+| 404 | `NOT_FOUND` | The provider ID is not owned by the caller or does not exist. |
 | 401 | `AI_PROVIDER_API_ERROR` | The provider answers HTTP 401 or 403. Message `The provider rejected the API key.` |
 | 502 | `AI_PROVIDER_API_ERROR` | The provider answers another error, or cannot be reached (`The provider returned an error.` / `The provider could not be reached.`). |
 | 502 | `AI_PROVIDER_API_ERROR` | The provider's reply cannot be read (`The provider sent an unreadable reply.`). |

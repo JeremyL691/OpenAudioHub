@@ -47,21 +47,25 @@ fn is_public_gemini_url(url: &reqwest::Url) -> bool {
     true
 }
 
-pub fn gemini_endpoint(base_url: &str, model: &str, action: &str) -> String {
+pub(crate) fn gemini_base(base_url: &str) -> Option<String> {
     let trimmed = base_url.trim().trim_end_matches('/');
-    let base = if trimmed.is_empty() || trimmed == OPENAI_BASE {
-        GEMINI_BASE.to_owned()
+    if trimmed.is_empty() || trimmed == OPENAI_BASE {
+        Some(GEMINI_BASE.to_owned())
     } else if let Ok(url) = reqwest::Url::parse(trimmed)
         && is_public_gemini_url(&url)
     {
         if url.path().is_empty() || url.path() == "/" {
-            format!("{trimmed}/v1beta")
+            Some(format!("{trimmed}/v1beta"))
         } else {
-            trimmed.to_owned()
+            Some(trimmed.to_owned())
         }
     } else {
-        GEMINI_BASE.to_owned()
-    };
+        None
+    }
+}
+
+pub fn gemini_endpoint(base_url: &str, model: &str, action: &str) -> String {
+    let base = gemini_base(base_url).unwrap_or_else(|| GEMINI_BASE.to_owned());
     let safe_model: String = model
         .trim()
         .trim_start_matches("models/")
