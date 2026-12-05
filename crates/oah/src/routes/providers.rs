@@ -97,8 +97,10 @@ struct Listed {
 }
 
 #[derive(Deserialize)]
-struct Catalog {
-    data: Vec<ListedModel>,
+#[serde(untagged)]
+enum Catalog {
+    Wrapped { data: Vec<ListedModel> },
+    Array(Vec<ListedModel>),
 }
 
 #[derive(Deserialize)]
@@ -827,8 +829,8 @@ async fn live_catalog(
     } else {
         let request =
             crate::ai::with_provider_headers(client.get(&url).bearer_auth(key), provider, base);
-        let listed: Catalog = catalog_reply(request).await?;
-        for model in listed.data {
+        let (Catalog::Wrapped { data } | Catalog::Array(data)) = catalog_reply(request).await?;
+        for model in data {
             let eligible = if chat {
                 eligible_chat_model(&model.id)
             } else if provider == "OpenRouter" {
@@ -1342,6 +1344,30 @@ async fn clear_default(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn live_together_catalog_accepts_bare_model_arrays() {
+        let upstream = Router::new().route(
+            "/v1/models",
+            get(|| async {
+                Json(json!([
+                    {"id": "openai/whisper-large-v3"},
+                    {"id": "vendor/new-chat", "name": "New Chat"}
+                ]))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+        let models = live_catalog("Together AI", &base, "test-key", true)
+            .await
+            .unwrap();
+        assert_eq!(
+            models,
+            BTreeMap::from([("vendor/new-chat".into(), "New Chat".into())])
+        );
+        server.abort();
+    }
 
     #[tokio::test]
     async fn live_gemini_catalog_follows_pages_and_filters_for_the_picker() {
