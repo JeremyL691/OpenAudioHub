@@ -8,3 +8,6 @@ allowBuilds:
 # Keep it at the patched release so a dependency audit stays clean.
 overrides:
   sharp: ">=0.35.5"
+  # ONNX Runtime 1.22 replaces its vulnerable tar-based native installer.
+  "@huggingface/transformers>onnxruntime-node": "1.22.0"
+  "onnxruntime-node>adm-zip": "^0.6.1"
