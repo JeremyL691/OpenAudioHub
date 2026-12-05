@@ -863,10 +863,10 @@ function ProviderDialog({ mode, existing, hasDefaultInColumn, onClose, onSaved }
             const existingEnhList = existing?.enhancementModels ?? [];
 
             const nextTransList = isTrans
-                ? Array.from(new Set([chosenModel, ...existingTransList, ...fetched].filter(Boolean)))
+                ? Array.from(new Set([chosenModel, ...existingTransList].filter(Boolean)))
                 : existingTransList;
             const nextEnhList = !isTrans
-                ? Array.from(new Set([chosenModel, ...existingEnhList, ...fetched].filter(Boolean)))
+                ? Array.from(new Set([chosenModel, ...existingEnhList].filter(Boolean)))
                 : existingEnhList;
 
             const flags = {

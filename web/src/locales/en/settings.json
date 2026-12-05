@@ -414,7 +414,7 @@
         "modelHintList": "Choose Custom… to enter a model ID that isn't listed.",
         "refreshModels": "Fetch latest models",
         "refreshingModels": "Fetching models",
-        "modelsRefreshed": "Models found: {count}. Save the provider to keep them.",
+        "modelsRefreshed": "Models found: {count}.",
         "noModelsFound": "The provider returned no matching models. You can still enter a model ID.",
         "refreshModelsFailed": "Could not fetch models.",
         "modelHintDynamic": "Only audio-input models are shown. Transcription uses chat-completions; mp3/wav recordings only.",

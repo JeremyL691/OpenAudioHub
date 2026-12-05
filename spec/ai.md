@@ -265,7 +265,7 @@ With `refresh: true`:
 - Gemini follows page tokens and offers Gemini models that support content generation, excluding specialized output and transcription models from chat. Dedicated Gemini transcription models can be offered for audio. ElevenLabs offers models recognizable as speech-to-text by ID.
 - OpenAI-compatible audio refresh uses transcription model IDs, except for OpenRouter, where the catalog must advertise audio input. Chat refresh excludes transcription and IDs containing `embed`, `rerank` or `tts`. Capability filters are suggestions, not guarantees; manual entry remains available.
 - The response contains unique IDs sorted by ID. If the provider cannot perform the requested role, it returns no models. The entire refresh has a 10-second timeout.
-- The settings picker merges the result with bundled and saved options without changing the selected model. The existing provider save request persists the list for that role.
+- The settings picker merges the result with bundled and saved options without changing the selected model. The fetched catalog is temporary; only a model selected by the user is saved.
 
 Without `refresh` (legacy picker behavior):
 
