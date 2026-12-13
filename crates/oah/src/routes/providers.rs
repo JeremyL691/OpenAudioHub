@@ -80,6 +80,13 @@ struct TestBody {
     #[serde(default)]
     kind: Option<String>,
     capability_override: Option<CapabilityOverride>,
+    open_router_capability: Option<OpenRouterProbeCapability>,
+}
+
+#[derive(Deserialize)]
+struct OpenRouterProbeCapability {
+    protocol: Protocol,
+    timestamps: bool,
 }
 
 #[derive(Deserialize)]
@@ -449,7 +456,10 @@ async fn update(
     let next_base = non_empty(body.base_url);
     let next_key = non_empty(body.api_key);
     let mut capabilities = read_capabilities(&row)?;
-    if next_key.is_some() || next_base != row.base_url {
+    if next_key.is_some()
+        || effective_base(&row.provider, next_base.clone())
+            != effective_base(&row.provider, row.base_url.clone())
+    {
         capabilities.retain(|capability| capability.source == Source::Custom);
         for capability in &mut capabilities {
             capability.discovered = false;
@@ -723,7 +733,23 @@ async fn probe(
     let mut capability = records
         .into_iter()
         .find(|record| record.model == model && record.protocol.is_audio() == transcription)
-        .unwrap_or_else(|| Capability::preset(&provider, &model, transcription));
+        .unwrap_or_else(|| {
+            if provider == "OpenRouter"
+                && transcription
+                && let Some(OpenRouterProbeCapability {
+                    protocol: protocol @ (Protocol::OpenRouterStt | Protocol::AudioChat),
+                    timestamps,
+                }) = body.open_router_capability
+            {
+                let mut capability = Capability::for_protocol(&provider, &model, protocol);
+                capability.source = Source::Catalog;
+                capability.discovered = true;
+                capability.timestamps = protocol == Protocol::OpenRouterStt && timestamps;
+                capability
+            } else {
+                Capability::preset(&provider, &model, transcription)
+            }
+        });
     let started = Instant::now();
     let connection = crate::ai::Provider {
         id: stored
@@ -803,18 +829,18 @@ async fn probe(
     }))
 }
 
+fn effective_base(provider: &str, given: Option<String>) -> String {
+    let base = base_url(given, crate::ai::preset_named(provider));
+    if provider == "Google Gemini" {
+        crate::ai::gemini_base(&base).unwrap_or(base)
+    } else {
+        base
+    }
+}
+
 fn matches_saved_connection(state: &AppState, row: &Row, base: &str, key: &str) -> ApiResult<bool> {
-    let saved = base_url(row.base_url.clone(), crate::ai::preset_named(&row.provider));
-    let saved = if row.provider == "Google Gemini" {
-        crate::ai::gemini_base(&saved).unwrap_or(saved)
-    } else {
-        saved
-    };
-    let effective = if row.provider == "Google Gemini" {
-        crate::ai::gemini_base(base).unwrap_or_else(|| base.to_owned())
-    } else {
-        base.to_owned()
-    };
+    let saved = effective_base(&row.provider, row.base_url.clone());
+    let effective = effective_base(&row.provider, Some(base.to_owned()));
     Ok(saved == effective
         && state
             .config
@@ -834,7 +860,10 @@ async fn save_discoveries(
     let Some(current) = find(&mut *tx, user, &row.id).await? else {
         return Ok(());
     };
-    if current.api_key != row.api_key || current.base_url != row.base_url {
+    if current.api_key != row.api_key
+        || effective_base(&current.provider, current.base_url.clone())
+            != effective_base(&row.provider, row.base_url.clone())
+    {
         return Ok(());
     }
     let mut records = read_capabilities(&current)?;
@@ -1554,6 +1583,19 @@ async fn clear_default(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_preset_url_has_the_same_effective_endpoint() {
+        let implicit = effective_base("OpenRouter", None);
+        assert_eq!(
+            effective_base("OpenRouter", Some(format!("{implicit}/"))),
+            implicit
+        );
+        assert_ne!(
+            effective_base("OpenRouter", Some("https://proxy.example/v1".into())),
+            implicit
+        );
+    }
 
     #[tokio::test]
     async fn live_together_catalog_accepts_bare_model_arrays() {

@@ -400,6 +400,7 @@
         "baseUrlPlaceholder": "https://api.example.com/v1",
         "defaultModel": "默认模型",
         "pickModel": "选择转写模型",
+        "pickEnhancementModel": "选择文本处理模型",
         "useForTranscription": "用于转写",
         "useForEnhancement": "用于 AI 增强",
         "saving": "正在保存服务商",

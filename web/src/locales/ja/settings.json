@@ -400,6 +400,7 @@
         "baseUrlPlaceholder": "https://api.example.com/v1",
         "defaultModel": "既定モデル",
         "pickModel": "文字起こしモデルを選択",
+        "pickEnhancementModel": "テキスト処理モデルを選択",
         "useForTranscription": "文字起こしに使う",
         "useForEnhancement": "AI 強化に使う",
         "saving": "プロバイダーを保存中",

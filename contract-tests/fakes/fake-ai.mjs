@@ -213,7 +213,17 @@ createServer((req, res) => {
                 ],
             });
         }
+        if (req.method === "GET" && path === "/audio/transcriptions/models"
+            && req.headers.authorization === "Bearer test-openrouter-key") {
+            return send(res, 200, { data: [{
+                id: "vendor/speech-lite",
+                output_modalities: [{ supported_parameters: { response_format: { values: ["verbose_json"] } } }],
+            }] });
+        }
         if (req.method === "POST" && path === "/audio/transcriptions") {
+            if (json?.model === "vendor/speech-lite") {
+                return send(res, 200, { text: "" });
+            }
             const file = formFile(raw, req.headers["content-type"]);
             const answer = () => {
                 const body = transcriptionControl.proportional

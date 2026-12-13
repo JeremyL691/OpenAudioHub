@@ -400,6 +400,7 @@
         "baseUrlPlaceholder": "https://api.example.com/v1",
         "defaultModel": "기본 모델",
         "pickModel": "스크립트 모델 선택",
+        "pickEnhancementModel": "텍스트 처리 모델 선택",
         "useForTranscription": "스크립트에 사용",
         "useForEnhancement": "AI 향상에 사용",
         "saving": "제공자 저장 중",

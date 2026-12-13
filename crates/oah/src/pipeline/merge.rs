@@ -33,6 +33,7 @@ pub struct Merged {
 }
 
 /// Item of the merged timeline, in milliseconds.
+#[derive(Clone)]
 struct Item {
     start_ms: i64,
     end_ms: i64,
@@ -100,19 +101,6 @@ fn chunk_items(chunk: &ChunkIn) -> Option<Vec<Item>> {
 }
 
 pub fn merge(chunks: &[ChunkIn]) -> Merged {
-    let mut pieces = Vec::new();
-    for (index, chunk) in chunks.iter().enumerate() {
-        let mut text = chunk.result.text.trim();
-        if index > 0 && chunk.start_sample < chunks[index - 1].end_sample {
-            let previous = &chunks[index - 1];
-            let single = matching_timed_boundary(previous, chunk);
-            text = trim_duplicate_prefix(previous.result.text.trim(), text, single);
-        }
-        if !text.is_empty() {
-            pieces.push(text);
-        }
-    }
-    let text = pieces.join("\n\n");
     let language = match chunks.first().and_then(|c| c.result.language.clone()) {
         Some(first)
             if chunks
@@ -126,8 +114,29 @@ pub fn merge(chunks: &[ChunkIn]) -> Merged {
 
     let mut items: Vec<Item> = Vec::new();
     let mut gaps = Vec::new();
-    for chunk in chunks {
-        match chunk_items(chunk) {
+    let mut pieces = Vec::new();
+    let mut previous_boundary: Option<Vec<Item>> = None;
+    for (index, chunk) in chunks.iter().enumerate() {
+        let found = chunk_items(chunk);
+        let mut text = chunk.result.text.trim();
+        if index > 0 && chunk.start_sample < chunks[index - 1].end_sample {
+            let previous = chunks[index - 1].result.text.trim();
+            match (&previous_boundary, &found) {
+                (Some(left), Some(right)) => {
+                    if let Some(count) = matching_timed_boundary(left, right) {
+                        text = trim_duplicate_prefix(previous, text, count, count);
+                    }
+                }
+                _ => text = trim_duplicate_prefix(previous, text, 2, 8),
+            }
+        }
+        if !text.is_empty() {
+            pieces.push(text);
+        }
+        previous_boundary = found
+            .as_ref()
+            .map(|items| items[items.len().saturating_sub(8)..].to_vec());
+        match found {
             Some(found) => {
                 let chunk_start_ms = ms_round(chunk.start_sample as f64 / SAMPLE_RATE * 1000.0);
                 for item in found {
@@ -149,12 +158,13 @@ pub fn merge(chunks: &[ChunkIn]) -> Merged {
             None => gaps.push(json!({
                 "start_ms": ms_round(chunk.start_sample as f64 / SAMPLE_RATE * 1000.0),
                 "end_ms": ms_round(chunk.end_sample as f64 / SAMPLE_RATE * 1000.0),
-                "text": chunk.result.text.trim(),
+                "text": text,
                 "chunk_index": chunk.index,
                 "timestamp_source": "missing",
             })),
         }
     }
+    let text = pieces.join("\n\n");
     let needs_alignment = !gaps.is_empty();
     if needs_alignment && items.is_empty() {
         return Merged {
@@ -233,35 +243,27 @@ pub fn merge(chunks: &[ChunkIn]) -> Merged {
     }
 }
 
-fn matching_timed_boundary(left: &ChunkIn, right: &ChunkIn) -> bool {
-    let (Some(a), Some(b)) = (chunk_items(left), chunk_items(right)) else {
-        return false;
-    };
-    a.last().zip(b.first()).is_some_and(|(a, b)| {
-        a.start_ms < b.end_ms
-            && b.start_ms < a.end_ms
-            && a.text.split_whitespace().count() == 1
-            && a.text.trim().eq_ignore_ascii_case(b.text.trim())
-            && left
-                .result
-                .text
-                .split_whitespace()
-                .next_back()
-                .is_some_and(|word| word.eq_ignore_ascii_case(a.text.trim()))
-            && right
-                .result
-                .text
-                .split_whitespace()
-                .next()
-                .is_some_and(|word| word.eq_ignore_ascii_case(b.text.trim()))
+fn matching_timed_boundary(left: &[Item], right: &[Item]) -> Option<usize> {
+    (1..=left.len().min(right.len())).rev().find_map(|count| {
+        let suffix = &left[left.len() - count..];
+        let words = suffix
+            .iter()
+            .map(|i| i.text.split_whitespace().count())
+            .sum();
+        (words <= 8
+            && suffix.iter().zip(right).all(|(a, b)| {
+                a.start_ms < b.end_ms
+                    && b.start_ms < a.end_ms
+                    && a.text.trim().eq_ignore_ascii_case(b.text.trim())
+            }))
+        .then_some(words)
     })
 }
 
-fn trim_duplicate_prefix<'a>(left: &str, right: &'a str, single: bool) -> &'a str {
+fn trim_duplicate_prefix<'a>(left: &str, right: &'a str, minimum: usize, limit: usize) -> &'a str {
     let left: Vec<_> = left.split_whitespace().collect();
     let right_words: Vec<_> = right.split_whitespace().take(9).collect();
-    let minimum = if single { 1 } else { 2 };
-    let matches = (minimum..=left.len().min(right_words.len()).min(8))
+    let matches = (minimum..=left.len().min(right_words.len()).min(limit).min(8))
         .rev()
         .find(|&count| {
             left[left.len() - count..]
@@ -394,12 +396,57 @@ mod tests {
     #[test]
     fn overlap_removes_only_matching_boundary_words() {
         assert_eq!(
-            trim_duplicate_prefix("one two Three!", "two three. four", false),
+            trim_duplicate_prefix("one two Three!", "two three. four", 2, 8),
             "four"
         );
         assert_eq!(
-            trim_duplicate_prefix("one two", "two three", false),
+            trim_duplicate_prefix("one two", "two three", 2, 8),
             "two three"
         );
+    }
+
+    #[test]
+    fn overlap_preserves_separate_timed_repetitions() {
+        let a = stored("thank you", None, vec![seg(0.5, 1.0, "thank you")]);
+        let b = stored("thank you", None, vec![seg(0.5, 1.0, "thank you")]);
+        let m = merge(&[
+            ChunkIn {
+                index: 0,
+                start_sample: 0,
+                end_sample: 32_000,
+                result: &a,
+            },
+            ChunkIn {
+                index: 1,
+                start_sample: 16_000,
+                end_sample: 48_000,
+                result: &b,
+            },
+        ]);
+        assert_eq!(m.transcript.text, "thank you\n\nthank you");
+        assert_eq!(m.timeline.len(), 2);
+    }
+
+    #[test]
+    fn untimed_gap_uses_the_same_trim_as_the_transcript() {
+        let a = stored("one two three", None, vec![seg(0.5, 2.0, "one two three")]);
+        let b = stored("two three four", None, vec![]);
+        let m = merge(&[
+            ChunkIn {
+                index: 0,
+                start_sample: 0,
+                end_sample: 32_000,
+                result: &a,
+            },
+            ChunkIn {
+                index: 1,
+                start_sample: 16_000,
+                end_sample: 48_000,
+                result: &b,
+            },
+        ]);
+        assert_eq!(m.transcript.text, "one two three\n\nfour");
+        assert_eq!(m.timeline[1]["text"], "four");
+        assert_eq!(m.timeline[1]["timestamp_source"], "missing");
     }
 }

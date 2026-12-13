@@ -453,6 +453,23 @@ test.describe("provider model list", () => {
         expect(await res.text()).not.toContain(KEY);
     });
 
+    test("saving an equivalent endpoint preserves discovered model capabilities", async () => {
+        const api = await user("ai-preserve-discovery");
+        const p = await addProvider(api);
+        const refresh = await api.post("/api/settings/ai/providers/models", {
+            data: { id: p.id, refresh: true, kind: "chat" },
+        });
+        expect(refresh.ok()).toBe(true);
+        const saved = await api.put(`/api/settings/ai/providers/${p.id}`, {
+            data: { baseUrl: fakeAiBaseUrl + "/", enhancementModel: "fake-chat-1" },
+        });
+        expect(saved.ok()).toBe(true);
+        const row = (await listProviders(api)).find(({ id }) => id === p.id);
+        expect(row?.modelCapabilities).toContainEqual(expect.objectContaining({
+            model: "fake-chat-1", source: "catalog", discovered: true,
+        }));
+    });
+
     test("chat models come from the upstream, sorted and without excluded ids", async () => {
         const api = await user("ai-models-chat");
         const res = await api.post("/api/settings/ai/providers/models", {

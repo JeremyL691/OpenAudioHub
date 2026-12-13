@@ -201,6 +201,7 @@ Request body (JSON):
 | `baseUrl` | string | Taken from the saved row, then the preset, when empty. |
 | `model` | string | Taken from the saved row, then the preset, when empty. |
 | `kind` | string | Optional probe kind override: `"chat"` or `"transcription"` / `"audio"`. When unset, inferred from the provider and model. |
+| `openRouterCapability` | object | Optional capability from the current OpenRouter catalog for a transcription probe without a saved matching capability: `protocol` (`"open_router_stt"` or `"audio_chat"`) and `timestamps` (boolean indicating support for timestamped responses). Not persisted. |
 
 Behaviour:
 

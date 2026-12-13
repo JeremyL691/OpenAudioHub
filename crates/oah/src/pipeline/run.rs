@@ -1117,7 +1117,7 @@ mod tests {
 
     /// How many provider answers are served before the rest are held, so an interrupted run
     /// always leaves work for the restart.
-    const HOLD_AFTER: usize = 4;
+    const HOLD_AFTER: usize = 1;
 
     /// A run interrupted after some chunks were finished: the next claim keeps those chunks,
     /// finds the saved speech detection, and only sends what is left.
@@ -1152,7 +1152,7 @@ mod tests {
         tokio::fs::copy(&fixture, &storage).await.unwrap();
         crate::pipeline::tests_support::seed_user_recording(&state, "r", "r.wav").await;
 
-        // A provider that answers the first few chunks and then holds, so the run always stops
+        // A provider that answers the first chunk and then holds, so the run always stops
         // with chunks still owed. Without the hold a fast machine finished every chunk before the
         // test could interrupt it, which made the restart untested rather than failing loudly.
         let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1193,7 +1193,8 @@ mod tests {
                         "_bytes": body.len(),
                     }))
                 }
-            }),
+            })
+            .layer(axum::extract::DefaultBodyLimit::max(25 * 1024 * 1024)),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1220,10 +1221,11 @@ mod tests {
         // has answered a few chunks, so nothing writes an outcome and the work folder stays.
         let running = tokio::spawn(run(state.clone(), first.clone()));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-        while asked.load(std::sync::atomic::Ordering::SeqCst) < 3 {
+        while asked.load(std::sync::atomic::Ordering::SeqCst) <= HOLD_AFTER {
             assert!(
-                std::time::Instant::now() < deadline,
-                "the run never reached a provider call"
+                !running.is_finished() && std::time::Instant::now() < deadline,
+                "the run never reached a held provider call ({} requests observed)",
+                asked.load(std::sync::atomic::Ordering::SeqCst)
             );
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
@@ -1246,12 +1248,11 @@ mod tests {
             .fetch_one(&state.db)
             .await
             .unwrap();
-            // The provider holds from `HOLD_AFTER` onwards, so reaching that count means every
-            // remaining chunk is parked. Combined with one stored chunk and the speech marker,
-            // the run is in the state the test exists to interrupt.
+            // The provider holds requests after the first. Once one is parked and the first
+            // chunk and speech marker are stored, the run is in the state the test interrupts.
             if done > 0
                 && saw_marker
-                && asked.load(std::sync::atomic::Ordering::SeqCst) >= HOLD_AFTER
+                && asked.load(std::sync::atomic::Ordering::SeqCst) > HOLD_AFTER
             {
                 break;
             }

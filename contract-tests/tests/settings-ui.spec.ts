@@ -1,5 +1,74 @@
 import { expect, test } from "@playwright/test";
-import { baseURL, clientHeaders, fakeAiBaseUrl, newUserContext } from "../helpers/api";
+import { baseURL, clientHeaders, fakeAiBaseUrl, fakeAiRequests, newUserContext } from "../helpers/api";
+
+for (const editing of [false, true]) {
+test(`an OpenRouter ${editing ? "editor with a changed endpoint" : "add dialog"} probes the selected catalog model through STT`, async ({ browser }) => {
+    const api = await newUserContext(`settings-ui-openrouter-probe-${editing}`);
+    try {
+        await api.put("/api/settings/user", { data: { onboardingCompleted: true } });
+        if (editing) {
+            const created = await api.post("/api/settings/ai/providers", { data: {
+                provider: "OpenRouter", apiKey: "test-openrouter-key", baseUrl: fakeAiBaseUrl + "/old",
+                transcriptionModel: "other/model", transcriptionModels: ["other/model"], isDefaultTranscription: true,
+            } });
+            expect(created.ok()).toBe(true);
+        }
+        const context = await browser.newContext({ baseURL, locale: "en-US", extraHTTPHeaders: clientHeaders(), storageState: await api.storageState() });
+        try {
+            const page = await context.newPage();
+            await page.goto("/settings/providers");
+            const column = page.getByTestId("provider-column-transcription");
+            await column.getByRole("button", { name: editing ? "Edit provider" : "Add Provider" }).first().click();
+            const dialog = page.getByRole("dialog");
+            if (!editing) {
+                await dialog.getByRole("combobox").first().click();
+                await page.getByRole("option", { name: "OpenRouter" }).click();
+                await dialog.getByLabel("API Key").fill("test-openrouter-key");
+            }
+            await dialog.getByLabel("Base URL (Optional)").fill(fakeAiBaseUrl);
+            await dialog.getByRole("button", { name: "Fetch latest models" }).click();
+            await expect(dialog.getByText("Models found: 1.")).toBeVisible();
+            await dialog.getByRole("combobox", { name: "Default Model" }).click();
+            await page.getByRole("option", { name: "vendor/speech-lite" }).click();
+            const before = (await fakeAiRequests("/audio/transcriptions")).at(-1)?.seq ?? 0;
+            await dialog.getByTestId("provider-test-connection").click();
+            await expect(dialog.getByText(/Connected ·/)).toBeVisible();
+            const requests = (await fakeAiRequests("/audio/transcriptions")).filter(({ seq }) => seq > before);
+            expect(requests).toContainEqual(expect.objectContaining({
+                json: expect.objectContaining({ model: "vendor/speech-lite", response_format: "verbose_json" }),
+            }));
+        } finally {
+            await context.close();
+        }
+    } finally {
+        await api.dispose();
+    }
+});
+}
+
+test("the enhancement add dialog uses an enhancement model placeholder after fetching", async ({ browser }) => {
+    const api = await newUserContext("settings-ui-enhancement-placeholder");
+    try {
+        await api.put("/api/settings/user", { data: { onboardingCompleted: true } });
+        const context = await browser.newContext({ baseURL, locale: "en-US", extraHTTPHeaders: clientHeaders(), storageState: await api.storageState() });
+        try {
+            const page = await context.newPage();
+            await page.goto("/settings/providers");
+            await page.getByTestId("provider-column-enhancement").getByRole("button", { name: "Add Provider" }).first().click();
+            const dialog = page.getByRole("dialog");
+            await dialog.getByRole("combobox").first().click();
+            await page.getByRole("option", { name: "Custom" }).click();
+            await dialog.getByLabel("API Key").fill("test-custom-key");
+            await dialog.getByLabel("Base URL (Optional)").fill(fakeAiBaseUrl);
+            await dialog.getByRole("button", { name: "Fetch latest models" }).click();
+            await expect(dialog.getByRole("combobox", { name: "Default Model" })).toHaveText("Pick an enhancement model");
+        } finally {
+            await context.close();
+        }
+    } finally {
+        await api.dispose();
+    }
+});
 
 test("an existing provider can fetch without changing the default until a model is selected", async ({ browser }) => {
     const api = await newUserContext("settings-ui-provider-models");

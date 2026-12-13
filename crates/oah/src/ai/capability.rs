@@ -56,7 +56,12 @@ pub struct Capability {
 impl Capability {
     pub fn preset(provider: &str, model: &str, audio: bool) -> Self {
         let protocol = if audio {
-            match (provider, model) {
+            let protocol_model = if provider == "Google Gemini" {
+                model.trim_start_matches("models/")
+            } else {
+                model
+            };
+            match (provider, protocol_model) {
                 ("Google Gemini", "gemini-3.5-transcribe") => Protocol::GeminiTranscribe,
                 ("Google Gemini", model)
                     if model.starts_with("gemini-3") || model.starts_with("gemini-4") =>
@@ -143,6 +148,23 @@ impl Capability {
             context_window: (!protocol.is_audio())
                 .then(|| crate::chat::capabilities::context_window(provider, model))
                 .flatten(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gemini_resource_names_keep_the_interactions_protocol() {
+        for (model, protocol) in [
+            ("models/gemini-3.5-transcribe", Protocol::GeminiTranscribe),
+            ("models/gemini-3-flash", Protocol::GeminiInteraction),
+        ] {
+            let capability = Capability::preset("Google Gemini", model, true);
+            assert_eq!(capability.protocol, protocol);
+            assert_eq!(capability.model, model);
         }
     }
 }

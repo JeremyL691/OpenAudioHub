@@ -43,9 +43,9 @@ const NOTE_OUTPUT: u32 = 1_024;
 const NOTE_PART_TOKENS: usize = 60_000;
 const CONTEXT_RESERVE: usize = 512;
 const TEMPERATURE: f64 = 0.5;
-/// The most earlier turns a question is read with, and the characters they may take.
+/// The most earlier turns a question is read with, and the tokens they may take.
 pub const HISTORY_TURNS: usize = 12;
-const HISTORY_CHARS: usize = 12_000;
+const HISTORY_TOKENS: usize = 3_000;
 const NOTE_TEMPERATURE: f64 = 0.2;
 
 struct Run {
@@ -304,7 +304,11 @@ async fn material(session: &mut Session<'_>) -> Result<Material, Outcome> {
         partial: false,
     };
     // What the prompt, the recent conversation and the answer take, so the transcript gets the rest.
-    let overhead = estimate_tokens(&answer_messages(session.job, &empty));
+    let overhead = estimate_tokens(&answer_messages(
+        session.job,
+        &empty,
+        answer_input_limit(session.context).saturating_sub(512),
+    ));
     let room = session
         .context
         .saturating_sub(overhead + answer_output(session.context) as usize + CONTEXT_RESERVE);
@@ -363,6 +367,10 @@ fn answer_output(context: usize) -> u32 {
     MAX_CALL_OUTPUT
         .min((context / 4) as u32)
         .max(MIN_OUTPUT_TOKENS)
+}
+
+fn answer_input_limit(context: usize) -> usize {
+    context.saturating_sub(answer_output(context) as usize + CONTEXT_RESERVE)
 }
 
 /// Reads every part of a long recording, keeping the source ids each note came from.
@@ -486,7 +494,7 @@ async fn write(
     material: Material,
     stop: &mut watch::Receiver<bool>,
 ) -> Outcome {
-    let messages = answer_messages(session.job, &material);
+    let messages = answer_messages(session.job, &material, answer_input_limit(session.context));
     let input = estimate_tokens(&messages);
     let room = session.context.saturating_sub(input + CONTEXT_RESERVE);
     let mut budget = session.budget;
@@ -598,7 +606,7 @@ fn current(shared: &Arc<Mutex<String>>) -> String {
 }
 
 /// The chat messages for the final answer.
-fn answer_messages(job: &Job, material: &Material) -> Value {
+fn answer_messages(job: &Job, material: &Material, input_limit: usize) -> Value {
     let mut partial = String::new();
     if material.partial {
         partial.push_str(
@@ -622,23 +630,24 @@ fn answer_messages(job: &Job, material: &Material) -> Value {
         json!({ "role": "system", "content": system }),
         json!({ "role": "user", "content": body }),
     ];
-    // The newest earlier turns that fit, so a follow-up question reads like one.
-    let mut kept: Vec<&(String, String)> = Vec::new();
-    let mut used = 0usize;
-    for pair in job.history.iter().rev() {
-        let size = pair.0.chars().count() + pair.1.chars().count();
-        if used + size > HISTORY_CHARS {
+    messages.push(json!({ "role": "user", "content": job.question }));
+    let mut messages = Value::Array(messages);
+    let limit = input_limit.min(estimate_tokens(&messages) + HISTORY_TOKENS);
+    for (question, answer) in job.history.iter().rev() {
+        let parts = messages.as_array_mut().unwrap();
+        parts.splice(
+            2..2,
+            [
+                json!({ "role": "user", "content": question }),
+                json!({ "role": "assistant", "content": answer }),
+            ],
+        );
+        if estimate_tokens(&messages) > limit {
+            messages.as_array_mut().unwrap().drain(2..4);
             break;
         }
-        used += size;
-        kept.push(pair);
     }
-    for (question, answer) in kept.into_iter().rev() {
-        messages.push(json!({ "role": "user", "content": question }));
-        messages.push(json!({ "role": "assistant", "content": answer }));
-    }
-    messages.push(json!({ "role": "user", "content": job.question }));
-    Value::Array(messages)
+    messages
 }
 
 /// Saves how a run ended.
@@ -805,6 +814,26 @@ mod tests {
             whole: false,
         };
         (state, job, dir)
+    }
+
+    #[tokio::test]
+    async fn answer_drops_old_cjk_turns_before_sending_a_follow_up() {
+        let (_state, mut job, _dir) = pending_turn().await;
+        job.history = vec![
+            ("旧的问题".into(), "汉".repeat(7_800)),
+            ("最近的问题".into(), "最近的回答".into()),
+        ];
+        let material = Material {
+            units: Vec::new(),
+            notes: Some("记录中的信息".repeat(500)),
+            partial: false,
+        };
+        let limit = answer_input_limit(8_000);
+        let messages = answer_messages(&job, &material, limit);
+        assert!(estimate_tokens(&messages) <= limit);
+        assert_eq!(messages.as_array().unwrap().len(), 5);
+        assert_eq!(messages[2]["content"], "最近的问题");
+        assert_eq!(messages[4]["content"], job.question);
     }
 
     #[tokio::test]

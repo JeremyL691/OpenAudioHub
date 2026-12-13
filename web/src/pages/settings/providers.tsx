@@ -26,6 +26,7 @@ interface ModelCapability {
     temperature: boolean;
     completionTokens: boolean;
     reasoning: boolean;
+    timestamps: boolean;
 }
 
 export interface ProviderRow {
@@ -865,6 +866,12 @@ function ProviderDialog({ mode, existing, hasDefaultInColumn, onClose, onSaved }
                 kind: mode === "transcription" ? "transcription" : "chat",
                 capabilityOverride,
             };
+            if (provider === "OpenRouter" && mode === "transcription") {
+                const capability = discovered.find((record) => record.model === model.trim());
+                if (capability) {
+                    body.openRouterCapability = { protocol: capability.protocol, timestamps: capability.timestamps };
+                }
+            }
             if (keyText) body.apiKey = keyText;
             if (existing) body.id = existing.id;
             const answer = await api<TestAnswer>("/api/settings/ai/providers/test", { method: "POST", json: body });
@@ -1051,7 +1058,7 @@ function ProviderDialog({ mode, existing, hasDefaultInColumn, onClose, onSaved }
                                 id={`${ids}-model`}
                                 aria-label={t("settings.providers.defaultModel")}
                                 value={model}
-                                placeholder={t("settings.providers.pickModel")}
+                                placeholder={t(mode === "transcription" ? "settings.providers.pickModel" : "settings.providers.pickEnhancementModel")}
                                 onValueChange={pickModel}
                                 options={modelOptions}
                                 className="w-fit"
