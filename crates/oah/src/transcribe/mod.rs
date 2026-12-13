@@ -1,9 +1,14 @@
 //! Transcription runs (spec/transcription.md) and automatic transcription of new recordings (spec/workers.md).
 
-mod diarize;
+pub(crate) mod diarize;
 mod engine;
+pub(crate) mod gemini_files;
+pub(crate) mod profiles;
 
-pub use engine::transcribe_file;
+pub use engine::{
+    GateDecision, PREFLIGHT_ABORTED, PREFLIGHT_COOLDOWN, SendGate, transcribe_file,
+    transcribe_file_with_gate,
+};
 
 use std::collections::HashMap;
 
@@ -58,6 +63,8 @@ pub struct Options {
     pub language: Option<String>,
     pub diarize: bool,
     pub speaker_count: Option<u32>,
+    /// True when the caller (audio pipeline) manages outbound retries and rate-limit backoff.
+    pub managed_retries: bool,
 }
 
 /// What to store for a finished run.
@@ -556,6 +563,7 @@ async fn run_options(
             .map(str::to_owned),
         diarize,
         speaker_count,
+        managed_retries: false,
     })
 }
 
@@ -746,6 +754,7 @@ mod tests {
             language: None,
             diarize: true,
             speaker_count: None,
+            managed_retries: false,
         };
         let new_id = queue_pipeline(&state, "u", "r", &provider, &options, true)
             .await

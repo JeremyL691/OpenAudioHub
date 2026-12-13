@@ -10,7 +10,11 @@
 //                            transcription answers fail, stall or what text they return; any field
 //                            left out keeps its current value
 //   POST /__reset            clears the requests, the failure counter and the chat override
+import { execFileSync } from "node:child_process";
+import { rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const port = Number(process.argv[2] ?? process.env.FAKE_AI_PORT ?? 3299);
 
@@ -146,12 +150,33 @@ function transcription(fields, file) {
     return { ...base, segments: segments.map(({ speaker, ...s }) => s) };
 }
 
+/** Duration of uploaded audio in seconds (fast WAV header read, else ffprobe). */
+function audioSeconds(raw) {
+    const wav = wavSeconds(raw);
+    if (wav > 0) return wav;
+    const tmp = join(tmpdir(), `oah-fake-ai-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.bin`);
+    try {
+        writeFileSync(tmp, raw);
+        const out = execFileSync(
+            process.env.FFPROBE_PATH ?? "ffprobe",
+            ["-v", "error", "-show_entries", "format=duration", "-of", "default=nk=1:nw=1", tmp],
+            { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+        ).trim();
+        const secs = Number.parseFloat(out);
+        return Number.isFinite(secs) && secs > 0 ? secs : 0;
+    } catch {
+        return 0;
+    } finally {
+        rmSync(tmp, { force: true });
+    }
+}
+
 /**
  * A transcript whose segments span the uploaded audio. The pipeline rejects timestamps
  * that run past a chunk, so the answer has to follow the length of what it received.
  */
 function proportionalTranscription(fields, file) {
-    const seconds = file ? wavSeconds(file) : 0;
+    const seconds = file ? audioSeconds(file) : 0;
     const duration = seconds > 0 ? seconds : 3;
     const spans = [
         { start: 0, end: duration / 2, text: "First part of the recording." },
