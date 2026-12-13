@@ -80,6 +80,7 @@ pub fn start_workers(state: &AppState) {
             Err(e) => tracing::warn!(error = %e, "could not close interrupted chat answers"),
         }
     });
+    tokio::spawn(ai::scheduler::log_metrics());
     transcribe::spawn(state);
     pipeline::spawn(state);
     summary::spawn(state);

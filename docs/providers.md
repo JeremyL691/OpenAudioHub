@@ -28,6 +28,8 @@ Most providers offer the OpenAI API: chat completions and audio transcriptions, 
 
 You can turn on **Use for transcription** for only one provider at a time. The same is true for **Use for AI enhancements**.
 
+AI requests share a per-process budget per upstream origin and credential. The defaults are four simultaneous requests, 60 requests per minute, and 240,000 estimated text tokens per minute. Set `AI_UPSTREAM_CONCURRENCY`, `AI_UPSTREAM_RPM`, or `AI_UPSTREAM_TPM` to match your provider account. Ask AI has priority without indefinitely blocking background jobs. A provider's 429 pauses new requests in the same pool, respecting its `Retry-After` up to one hour. Multiple server processes do not share this budget.
+
 ## Presets
 
 | Provider | Base address | Default transcription model | Transcription | Summaries |

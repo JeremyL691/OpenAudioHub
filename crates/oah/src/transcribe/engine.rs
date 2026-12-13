@@ -12,6 +12,7 @@ use tokio::process::Command;
 use super::diarize::{self, Speakers};
 use super::{Options, Segment, Transcript};
 use crate::AppState;
+use crate::ai::scheduler::{self, Priority};
 use crate::ai::{self, AiError, ChatOptions, Provider};
 use crate::config;
 use crate::ids;
@@ -111,7 +112,7 @@ async fn gemini_style(
             .await
             {
                 Ok(transcript) => return Ok(transcript),
-                Err(e) if e.code == "AI_AUTH_FAILED" => return Err(e),
+                Err(e) if e.retryable => return Err(e),
                 Err(_) => {}
             }
         }
@@ -172,8 +173,13 @@ async fn gemini_style(
                 });
             }
             Ok(resp) => {
-                last_err = Some(ai::status_error(resp.status()));
+                let error = ai::status_error(resp.status());
+                if error.retryable || matches!(resp.status().as_u16(), 401 | 403) {
+                    return Err(error);
+                }
+                last_err = Some(error);
             }
+            Err(e) if e.retryable => return Err(e),
             Err(e) => last_err = Some(e),
         }
     }
@@ -258,7 +264,7 @@ async fn gemini_interactions(
 
 async fn gemini_audio_request(
     request: reqwest::RequestBuilder,
-) -> Result<reqwest::Response, AiError> {
+) -> Result<scheduler::Response, AiError> {
     let request = request.build().map_err(ai::upstream_error)?;
     if request
         .body()
@@ -269,10 +275,7 @@ async fn gemini_audio_request(
             "The encoded Gemini audio request exceeds the inline size limit.",
         ));
     }
-    ai::client()
-        .execute(request)
-        .await
-        .map_err(ai::upstream_error)
+    scheduler::execute(ai::client(), request, Priority::Background, 0).await
 }
 
 fn parse_gemini_interaction(value: &Value, options: &Options) -> Result<Transcript, AiError> {
@@ -378,8 +381,7 @@ async fn eleven_style(
         .map(Bytes::from)
         .map_err(|_| failed("Could not read the audio file."))?;
     let filename = upload_name(&options.filename, path);
-    let mut attempt = 0;
-    loop {
+    {
         let mut form = Form::new()
             .part(
                 "file",
@@ -405,31 +407,15 @@ async fn eleven_style(
         if let Some(n) = speaker_count {
             form = form.text("num_speakers", n.to_string());
         }
-        let response = ai::client()
+        let request = ai::client()
             .post(format!("{}/speech-to-text", provider.base_url))
             .header("xi-api-key", &provider.api_key)
             .timeout(timeout)
-            .multipart(form)
-            .send()
-            .await;
-        let response = match response {
-            Ok(r) if r.status().is_success() => r,
-            Ok(r)
-                if attempt < 2
-                    && matches!(r.status().as_u16(), 429 | 500 | 502 | 503 | 504 | 524) =>
-            {
-                attempt += 1;
-                tokio::time::sleep(Duration::from_secs(1 << (attempt - 1))).await;
-                continue;
-            }
-            Ok(r) => return Err(ai::status_error(r.status())),
-            Err(_) if attempt < 2 => {
-                attempt += 1;
-                tokio::time::sleep(Duration::from_secs(1 << (attempt - 1))).await;
-                continue;
-            }
-            Err(e) => return Err(ai::upstream_error(e)),
-        };
+            .multipart(form);
+        let response = scheduler::send(request, Priority::Background, 0).await?;
+        if !response.status().is_success() {
+            return Err(ai::status_error(response.status()));
+        }
         if response
             .content_length()
             .is_some_and(|n| n > ELEVEN_MAX_RESPONSE as u64)
@@ -462,11 +448,11 @@ async fn eleven_style(
         let detected = value["language_code"]
             .as_str()
             .and_then(|s| normalize_language(s).ok());
-        return Ok(Transcript {
+        Ok(Transcript {
             text,
             language: detected,
             segments,
-        });
+        })
     }
 }
 
@@ -852,14 +838,12 @@ async fn post_form(
     form: Form,
     timeout: Duration,
 ) -> Result<Value, AiError> {
-    let res = ai::client()
+    let request = ai::client()
         .post(format!("{}{path}", provider.base_url))
         .bearer_auth(&provider.api_key)
         .timeout(timeout)
-        .multipart(form)
-        .send()
-        .await
-        .map_err(ai::upstream_error)?;
+        .multipart(form);
+    let res = scheduler::send(request, Priority::Background, 0).await?;
     if !res.status().is_success() {
         return Err(ai::status_error(res.status()));
     }

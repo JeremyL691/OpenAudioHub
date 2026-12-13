@@ -171,7 +171,7 @@ Limits:
 - Responses larger than 32 MB are a failure.
 - A response is read as JSON. Invalid JSON or a response that does not match the expected shape is a failure (`ElevenLabs returned an unreadable reply.`).
 
-Retries: up to 2 retries after a 429, 500, 502, 503, 504, or 524 response, and after network errors and timeouts. The wait is 1 second before the first retry and 2 seconds before the second.
+The ElevenLabs adapter does not retry on its own. The pipeline can retry a failed chunk within its attempt budget and respects the shared upstream cooldown.
 
 Failures:
 

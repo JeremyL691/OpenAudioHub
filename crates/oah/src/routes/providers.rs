@@ -212,7 +212,7 @@ async fn saved_chat_models(
             &base,
         );
         let mut upstream_models: Vec<Value> = Vec::new();
-        if let Ok(response) = request.timeout(LIST_TIMEOUT).send().await
+        if let Ok(response) = call(request, LIST_TIMEOUT).await
             && let Ok(listed) = response.json::<Listed>().await
         {
             for model in listed.data {
@@ -896,8 +896,14 @@ enum Upstream {
 async fn call(
     req: reqwest::RequestBuilder,
     timeout: Duration,
-) -> Result<reqwest::Response, Upstream> {
-    let res = req.timeout(timeout).send().await.map_err(|e| {
+) -> Result<crate::ai::scheduler::Response, Upstream> {
+    let res = crate::ai::scheduler::send_raw(
+        req.timeout(timeout),
+        crate::ai::scheduler::Priority::Background,
+        0,
+    )
+    .await
+    .map_err(|e| {
         if e.is_timeout() {
             Upstream::Timeout
         } else {

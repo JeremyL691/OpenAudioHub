@@ -16,6 +16,7 @@ use tokio::process::Command;
 
 use super::{merge, plan, vad};
 use crate::AppState;
+use crate::ai::scheduler::{ATTEMPTS, retry_delay};
 use crate::ai::{self, Provider};
 use crate::jobs::{self, Job, Outcome};
 use crate::routes::recordings::media;
@@ -23,8 +24,6 @@ use crate::transcribe::{self, Options, Saved};
 
 /// Chunk sends that run at once (stt_concurrency).
 const STT_CONCURRENCY: usize = 3;
-/// Tries per chunk before it fails.
-const CHUNK_ATTEMPTS: u32 = 6;
 /// The provider's per-chunk limits (170 s and 50 MIB).
 const MAX_CHUNK_SAMPLES: u64 = 2_720_000;
 const MAX_WAV_BYTES: usize = 50 * 1024 * 1024;
@@ -164,6 +163,13 @@ async fn check_cancel(db: &SqlitePool, job_id: &str) -> Step<()> {
         Err(Stop::Cancelled)
     } else {
         Ok(())
+    }
+}
+
+async fn wait_for_cancel(db: &SqlitePool, job_id: &str) -> Step<()> {
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        check_cancel(db, job_id).await?;
     }
 }
 
@@ -790,7 +796,16 @@ async fn transcribe_one(ctx: &Ctx<'_>, index: i64, start: u64, end: u64) -> Step
     loop {
         attempt += 1;
         mark_running(db, ctx.lease, index, attempt).await?;
-        match transcribe::transcribe_file(ctx.state, ctx.provider, &wav_path, ctx.options).await {
+        let response = tokio::select! {
+            result = transcribe::transcribe_file(ctx.state, ctx.provider, &wav_path, ctx.options) => result,
+            cancelled = wait_for_cancel(db, &ctx.lease.id) => return cancelled,
+        };
+        tracing::debug!(
+            audio_seconds = samples as f64 / 16_000.0,
+            attempt,
+            "AI upstream audio chunk attempt"
+        );
+        match response {
             Ok(t) => {
                 let response = serde_json::to_string(&merge::Stored {
                     text: t.text,
@@ -811,9 +826,11 @@ async fn transcribe_one(ctx: &Ctx<'_>, index: i64, start: u64, end: u64) -> Step
                 store_success(db, ctx.lease, index, &response).await?;
                 break;
             }
-            Err(e) if e.retryable && attempt < CHUNK_ATTEMPTS => {
-                tokio::time::sleep(retry_delay(attempt)).await;
-                check_cancel(db, &ctx.lease.id).await?;
+            Err(e) if e.retryable && attempt < ATTEMPTS => {
+                tokio::select! {
+                    _ = tokio::time::sleep(retry_delay(attempt)) => check_cancel(db, &ctx.lease.id).await?,
+                    cancelled = wait_for_cancel(db, &ctx.lease.id) => return cancelled,
+                }
             }
             Err(e) => {
                 record_failure(db, ctx.lease, index, e.code, &e.message).await?;
@@ -885,13 +902,6 @@ async fn record_failure(
     .rows_affected()
         == 1;
     guard(wrote)
-}
-
-/// Exponential delay from 2 s, capped at 120 s, with up to 1 s of jitter (spec 8.5).
-fn retry_delay(attempt: u32) -> Duration {
-    let delay = (2.0 * 2f64.powi(attempt as i32 - 1)).min(120.0);
-    let jitter = rand::random_range(0.0..=(0.2 * delay).min(1.0));
-    Duration::from_secs_f64(delay + jitter)
 }
 
 /// Reads the PCM bytes of samples `start..end`.

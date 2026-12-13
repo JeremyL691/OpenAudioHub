@@ -7,10 +7,10 @@
 
 use std::time::Duration;
 
-use futures_util::StreamExt;
 use reqwest::header;
 use serde_json::{Value, json};
 
+use crate::ai::scheduler::{self, Priority};
 use crate::ai::{Provider, chat_body, client, status_error, with_provider_headers};
 use crate::chat::capabilities::Effort;
 
@@ -345,12 +345,16 @@ async fn openai(
     let req = client()
         .post(format!("{}/chat/completions", provider.base_url))
         .bearer_auth(&provider.api_key);
-    let response = with_provider_headers(req, &provider.name, &provider.base_url)
+    let request = with_provider_headers(req, &provider.name, &provider.base_url)
         .timeout(timeout)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| StreamError::from_ai(crate::ai::upstream_error(e)))?;
+        .json(&body);
+    let response = scheduler::send(
+        request,
+        Priority::Interactive,
+        scheduler::background_tokens(&body, budget),
+    )
+    .await
+    .map_err(StreamError::from_ai)?;
     read_response(response, limits, parse_openai_chunk, on_text, on_thinking).await
 }
 
@@ -380,14 +384,18 @@ async fn gemini(
         "{}?alt=sse",
         crate::ai::gemini_endpoint(&provider.base_url, &model, "streamGenerateContent")
     );
-    let response = client()
+    let request = client()
         .post(url)
         .header("x-goog-api-key", &provider.api_key)
         .timeout(timeout)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| StreamError::from_ai(crate::ai::upstream_error(e)))?;
+        .json(&body);
+    let response = scheduler::send(
+        request,
+        Priority::Interactive,
+        scheduler::background_tokens(&body, budget),
+    )
+    .await
+    .map_err(StreamError::from_ai)?;
     read_response(response, limits, parse_gemini_chunk, on_text, on_thinking).await
 }
 
@@ -418,7 +426,7 @@ fn gemini_messages(messages: &Value) -> (Vec<Value>, Vec<Value>) {
 
 /// Reads the events of a response, keeping the answer text they carry.
 async fn read_response(
-    response: reqwest::Response,
+    mut response: scheduler::Response,
     limits: Limits,
     parse_chunk: fn(&str) -> Option<ChunkData>,
     on_text: impl Fn(&str) + Send + 'static,
@@ -464,14 +472,14 @@ async fn read_response(
     let mut saw_reasoning = false;
     let mut last_finish_reason = None;
     let mut saw_done = false;
-    let mut stream = response.bytes_stream();
-
     loop {
-        let chunk = stream.next().await;
+        let chunk = response
+            .chunk()
+            .await
+            .map_err(|e| StreamError::from_ai(crate::ai::upstream_error(e)))?;
         let at_eof = chunk.is_none();
         let events = match chunk {
-            Some(Ok(bytes)) => parser.push(&bytes),
-            Some(Err(e)) => return Err(StreamError::from_ai(crate::ai::upstream_error(e))),
+            Some(bytes) => parser.push(&bytes),
             None => parser.finish(),
         }
         .map_err(StreamError::limit)?;
@@ -540,7 +548,13 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let response = client().get(format!("http://{addr}")).send().await.unwrap();
+        let response = scheduler::send(
+            client().get(format!("http://{addr}")),
+            Priority::Interactive,
+            0,
+        )
+        .await
+        .unwrap();
         let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
         let received = seen.clone();
         let result = read_response(

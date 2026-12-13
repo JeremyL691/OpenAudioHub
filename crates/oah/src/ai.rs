@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 use crate::AppState;
 use crate::error::{ApiResult, AppError};
 
+pub(crate) mod scheduler;
+
 pub const OPENAI_BASE: &str = "https://api.openai.com/v1";
 pub const GEMINI_BASE: &str = "https://generativelanguage.googleapis.com/v1beta";
 
@@ -645,15 +647,15 @@ async fn gemini_chat(
         body["systemInstruction"] = json!({"parts": system});
     }
     let url = gemini_endpoint(&provider.base_url, model, "generateContent");
-    for attempt in 0..2 {
-        let res = client()
+    {
+        let request = client()
             .post(&url)
             .header("x-goog-api-key", &provider.api_key)
             .timeout(options.timeout)
-            .json(&body)
-            .send()
-            .await
-            .map_err(upstream_error)?;
+            .json(&body);
+        let res =
+            scheduler::send_retrying(request, scheduler::background_tokens(&body, options.budget))
+                .await?;
         if res.status().is_success() {
             let value: Value = res.json().await.map_err(upstream_error)?;
             let answer = value["candidates"][0]["content"]["parts"]
@@ -675,14 +677,9 @@ async fn gemini_chat(
             return Ok(answer);
         }
         let code = res.status();
-        if matches!(code.as_u16(), 429 | 500 | 502 | 503 | 504) && attempt == 0 {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            continue;
+        if !matches!(code.as_u16(), 400 | 404) {
+            return Err(status_error(code));
         }
-        if matches!(code.as_u16(), 400 | 404 | 503) {
-            break;
-        }
-        return Err(status_error(code));
     }
 
     let mut prompt_lines = Vec::new();
@@ -702,15 +699,17 @@ async fn gemini_chat(
         "model": model,
         "input": prompt_lines.join("\n\n"),
     });
-    let res = client()
+    let request = client()
         .post(gemini_interactions_endpoint(&provider.base_url))
         .header("x-goog-api-key", &provider.api_key)
         .header("Api-Revision", "2026-05-20")
         .timeout(options.timeout)
-        .json(&interaction_body)
-        .send()
-        .await
-        .map_err(upstream_error)?;
+        .json(&interaction_body);
+    let res = scheduler::send_retrying(
+        request,
+        scheduler::background_tokens(&interaction_body, options.budget),
+    )
+    .await?;
     if !res.status().is_success() {
         return Err(status_error(res.status()));
     }
@@ -751,12 +750,18 @@ async fn chat_once(provider: &Provider, body: &Value, timeout: Duration) -> Resu
     let req = client()
         .post(format!("{}/chat/completions", provider.base_url))
         .bearer_auth(&provider.api_key);
-    let res = with_provider_headers(req, &provider.name, &provider.base_url)
+    let request = with_provider_headers(req, &provider.name, &provider.base_url)
         .timeout(timeout)
-        .json(body)
-        .send()
-        .await
-        .map_err(upstream_error)?;
+        .json(body);
+    let budget = body["max_completion_tokens"]
+        .as_u64()
+        .or_else(|| body["max_tokens"].as_u64())
+        .unwrap_or_default() as u32;
+    let res = if body["messages"][0]["content"][1]["type"] == "input_audio" {
+        scheduler::send(request, scheduler::Priority::Background, 0).await?
+    } else {
+        scheduler::send_retrying(request, scheduler::background_tokens(body, budget)).await?
+    };
     if !res.status().is_success() {
         return Err(status_error(res.status()));
     }

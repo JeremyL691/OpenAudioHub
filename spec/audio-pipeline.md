@@ -375,7 +375,7 @@ A chunk's state is one of `queued`, `running`, `completed`, `failed`.
 | HTTP 429 or 5xx from the provider | Retried. |
 | Any other HTTP error, or an empty answer | Not retried; the chunk is `failed` with the provider's code and message. |
 
-- A chunk gets at most 6 attempts in one run. Attempts restart at 1 on each run.
+- A chunk gets at most three attempts in one run. Attempts restart at 1 on each run.
 - Delay after attempt n: min(2 × 2^(n−1), 120) seconds, plus a random extra of up to
   min(1, 0.2 × delay) seconds. Delays are 2, 4, 8, 16 and 32 seconds before jitter.
 - A cancel is checked before each chunk and after each retry delay.
@@ -394,7 +394,7 @@ provider's style:
 | Style | Request | What the pipeline gets back |
 |-------|---------|-----------------------------|
 | Google Gemini | Text transcription request with the WAV, 20 MB limit | Text only, no timings. The language is the job's language. |
-| ElevenLabs | Speech-to-text request with word timings, speaker labels when diarization is on, and the speaker count hint when one is set. The request itself retries up to 2 times on 429, 500, 502, 503, 504 and 524, waiting 1 s and then 2 s. | Segments from word timings. With diarization on, speaker labels are `Speaker N`, numbered by first appearance in the chunk. Words without a speaker continue the previous speaker, or `Unknown speaker`. |
+| ElevenLabs | Speech-to-text request with word timings, speaker labels when diarization is on, and the speaker count hint when one is set. Retries are handled by the chunk worker, not the adapter. | Segments from word timings. With diarization on, speaker labels are `Speaker N`, numbered by first appearance in the chunk. Words without a speaker continue the previous speaker, or `Unknown speaker`. |
 | Chat-based transcription | Chat request with the audio as base64 (mp3 or wav) | Text only, no timings. |
 | Diarizing model (model name contains `diarize`) | Diarized JSON request, only when diarization is on; with it off the whisper-style request is used | Segments with speaker labels `Speaker N`, numbered per chunk. |
 | Whisper-style (default) | Multipart request. `verbose_json` for most models, `json` for `gpt-4o` models | With `verbose_json`: text, language and segments. With `json`: text only. |
@@ -523,8 +523,9 @@ Errors are stored cut to 1000 characters.
 the status is `queued`, `running` or `paused_disk`.
 
 - A queued job becomes `cancelled` at once, and its work folder is deleted.
-- A running or paused job gets phase `cancelled`. The worker notices it at its next check
-  and deletes the work folder. Checks happen before each chunk send, between retries,
+- A running or paused job gets phase `cancelled`. The worker checks for cancellation every second during chunk requests and retry waits, drops the pending request, and notices cancellation at the next check in other phases.
+  Dropping the local request does not guarantee upstream processing stops.
+  The worker deletes the work folder. Checks also happen before each chunk send,
   after each speech-detection block, and every second while paused.
 - A cancel is checked again when the transcript is saved. If it committed before the
   save, nothing is stored, the work folder is deleted, and the status is `cancelled`. If
