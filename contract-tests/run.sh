@@ -64,12 +64,17 @@ fi
 
 if [ "$MODE" = "server" ] || [ "$MODE" = "pipeline" ] || [ "$MODE" = "single" ]; then
   pipeline_enabled="false"
-  provider_timeout=""
+  pipeline_env=()
   if [ "$MODE" = "pipeline" ]; then
     port="${OAH_SERVER_PORT:-3212}"
     pipeline_enabled="true"
-    # A short provider timeout keeps the "never answers" case inside a test's patience.
-    provider_timeout="WHISPER_REQUEST_TIMEOUT_MS=3000"
+    # A short provider timeout keeps the "never answers" case inside a test's patience, and
+    # shorter chunk bounds ensure the generated 3-minute fixture exercises multi-chunk merging.
+    pipeline_env=(
+      WHISPER_REQUEST_TIMEOUT_MS=3000
+      AUDIO_PIPELINE_TARGET_CHUNK_SECS=60
+      AUDIO_PIPELINE_MAX_CHUNK_SECS=90
+    )
   elif [ "$MODE" = "single" ]; then
     port="${OAH_SERVER_PORT:-3213}"
   else
@@ -101,7 +106,7 @@ if [ "$MODE" = "server" ] || [ "$MODE" = "pipeline" ] || [ "$MODE" = "single" ];
     ENCRYPTION_KEY="$(openssl rand -hex 32)" \
     RATE_LIMIT_TRUST_PROXY_HEADERS=true OAH_PLAUD_API_BASE="http://127.0.0.1:3298" \
     AUDIO_PIPELINE_ENABLED="$pipeline_enabled" WEBHOOKS_REQUIRE_PUBLIC_TARGETS=false \
-    ${provider_timeout:+$provider_timeout} OAH_WEB_DIR="$web_out" \
+    ${pipeline_env[@]+"${pipeline_env[@]}"} OAH_WEB_DIR="$web_out" \
     "$target_dir/debug/oah-server" >"$ROOT/.dev-artifacts/contract-server-$port.log" 2>&1 &
   pids+=($!)
 fi

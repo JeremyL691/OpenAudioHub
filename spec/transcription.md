@@ -103,12 +103,12 @@ Request, sent to `{baseUrl}/audio/transcriptions` as `multipart/form-data`, with
 
 Response parsing:
 
-- `verbose_json`: text is the `text` field; `detectedLanguage` is the `language` field, or `null` when absent.
+- `verbose_json`: text is the `text` field; `detectedLanguage` is the `language` field, or `null` when absent. Whole-segment silence hallucination filtering requires explicit silence or low-confidence evidence (missing metrics are never treated as low confidence): `no_speech_prob > 0.85` with `avg_logprob < -1.0`, `no_speech_prob > 0.95` with low or absent `avg_logprob`, or explicit low confidence (`no_speech_prob > 0.5` or `avg_logprob < -0.8`) paired with `compression_ratio > 2.6`, a pure single-phrase repetitive loop with no unique words, a repeated low-confidence segment run, or a known subtitle watermark. High-confidence speech (including brief laughter, repeated counts with unique words, and consecutive short turns) is preserved. When any segment is filtered, `text` is rebuilt from the remaining segments.
 - `json`: text is the `text` field; `detectedLanguage` is `null`.
 - `diarized_json`: see Diarized output below.
 - For SenseVoice models, inline metadata tags such as `<|zh|>` and `<|NEUTRAL|>` are removed from the transcript text.
 
-Size handling. Before upload, audio larger than 24 MiB (the `WHISPER_MAX_BYTES` setting, which cannot exceed 25 MiB) is re-encoded to mono Opus in an Ogg container (content type `audio/ogg`), starting at 12 kbit/s (`WHISPER_COMPRESS_BITRATE_KBPS`). If the result is still over 25 MiB, the bitrate is halved and the encode repeated until it fits or reaches 6 kbit/s. If it still does not fit, the run fails with `TRANSCRIPTION_FAILED`. Audio at or under the limit is sent unchanged.
+Size handling. Providers that require uncompressed WAV (`Ollama`) keep WAV format (converting non-WAV inputs to 16 kHz mono WAV) and fail with `FILE_TOO_LARGE` when over limit rather than re-encoding to Ogg/Opus. For other whisper-style providers, audio larger than 24 MiB (the `WHISPER_MAX_BYTES` setting, which cannot exceed 25 MiB) is re-encoded to mono Opus in an Ogg container (content type `audio/ogg`), starting at 12 kbit/s (`WHISPER_COMPRESS_BITRATE_KBPS`). If the result is still over 25 MiB, the bitrate is halved and the encode repeated until it fits or reaches 6 kbit/s. If it still does not fit, the run fails with `TRANSCRIPTION_FAILED`. Audio at or under the limit is sent unchanged.
 
 Timeout. Each request waits up to `WHISPER_REQUEST_TIMEOUT_MS` (default 3,600,000 ms).
 
@@ -117,7 +117,7 @@ Timeout. Each request waits up to `WHISPER_REQUEST_TIMEOUT_MS` (default 3,600,00
 Used when the model name contains `diarize` and `speakerDiarization` is on. The request
 sends `response_format` = `diarized_json` and also `chunking_strategy` = `auto`:
 
-1. The audio is converted to mp3 first.
+1. Valid MP3 audio already within the upload limit is reused directly; other inputs are converted to mp3 first.
 2. If the audio is longer than 1,199 seconds, it is cut into equal parts of at most 1,199 seconds. Each part is sent separately as `diarized_json` with its own file name (`<name>-part-N.mp3`).
 3. Each response's segments are merged into turns and labelled as described under Speaker labels. Part offsets are added to the timestamps.
 4. The parts are joined with a blank line. `detectedLanguage` is `null`.
@@ -148,14 +148,16 @@ Request, sent as JSON to `{baseUrl}/chat/completions` with the requested transcr
 
 ## Gemini style
 
-Request: an Interactions call (`{baseUrl}/interactions`, with `"store": false`) for `transcribe` and Gemini 3 or 4 models, or a generate-content call (`{baseUrl}/models/{model}:generateContent`) with the instruction text and base64 `inlineData`. The stored base URL override applies to both endpoints (desktop and single-user deployments allow explicit local or private proxy URLs; multi-user deployments validate public DNS resolution and reject disallowed URLs rather than falling back to Google). Redirects are disabled so `x-goog-api-key` is never forwarded cross-origin. Requests honor `WHISPER_REQUEST_TIMEOUT_MS`.
+Request:
 
-- Audio over 20 MB is automatically compressed to mono Opus in an Ogg container (`audio/ogg`) using `ffmpeg`, starting at `WHISPER_COMPRESS_BITRATE_KBPS` (12 kbps) down to 6 kbps until it fits under 20 MB. If it still exceeds 20 MB after compression, the run fails.
-- Parts marked `"thought": true` are filtered out of `generateContent` responses.
-- Interactions responses read both `speaker` and `speaker_label` annotations, render `Speaker N: text` lines when speaker diarization is enabled, and send normalized `language_codes`.
+- For `*-transcribe`, Gemini 3, and Gemini 4 models: an Interactions API call to `{baseUrl}/interactions` with `"store": false`, `x-goog-api-key`, and `Api-Revision`. `*-transcribe` models request verbatim transcription with word timestamps and, when diarization is on, speaker labels (`speaker` and `speaker_label` annotations rendered as `Speaker N: text`, with normalized `language_codes`).
+- For earlier Gemini models (or non-transcribe Gemini 3 and 4 models when a proxy returns 404 on `/interactions`): a generate-content call to `{baseUrl}/models/{model}:generateContent` with parts marked `"thought": true` filtered out.
+- All API, upload, and cleanup endpoints are derived strictly from the provider's configured base URL (defaulting to `https://generativelanguage.googleapis.com/v1beta` only when empty; desktop and single-user deployments allow explicit local or private proxy URLs, while multi-user deployments validate public DNS resolution and reject disallowed URLs with `INVALID_PROVIDER_URL` rather than falling back to Google). Automatic HTTP redirects are disabled across all Gemini requests so `x-goog-api-key` cannot leak across origins. Requests honor `WHISPER_REQUEST_TIMEOUT_MS`.
+- Audio files larger than 4 MiB stream through the Gemini Resumable Upload Files API (`POST {uploadBase}/upload/v1beta/files`), pass the resulting file URI (`{"type": "audio", "uri": ..., "mime_type": ...}` for Interactions or `fileData` for `generateContent`), and register an RAII cleanup guard with retries as soon as a remote file name exists so `DELETE` runs even on missing URIs, polling errors, timeouts, or cancellation.
+- Audio up to 4 MiB, or requests whose upload initialization (`start`) returns 404, 405, or 501 before creating a remote file, use base64 `inlineData`. Inline audio over 14 MiB raw (so the base64 JSON request stays under 20 MiB) is compressed to mono Opus (`audio/ogg`) starting at `WHISPER_COMPRESS_BITRATE_KBPS` down to 6 kbps until it fits. Post-upload polling or inference failures never fall back to duplicate inline requests.
 - HTTP 401 and 403 responses fail fast with `AI_AUTH_FAILED` without retrying fallback models.
 - Unsupported audio types are refused.
-- An empty answer fails the run.
+- Rate-limit responses (HTTP 429) return immediately with their upstream retry delay instead of cascading across fallback models.
 - `detectedLanguage` is the language hint, or `null`.
 
 ## ElevenLabs style
@@ -176,7 +178,7 @@ Limits:
 - Responses larger than 32 MB are a failure.
 - A response is read as JSON. Invalid JSON or a response that does not match the expected shape is a failure (`ElevenLabs returned an unreadable reply.`).
 
-Retries: up to 2 retries after a 429, 500, 502, 503, 504, or 524 response, and after network errors and timeouts. The wait is 1 second before the first retry and 2 seconds before the second.
+Retries: synchronous runs perform up to 2 retries after a 429, 500, 502, 503, 504, or 524 response (honoring `Retry-After` when present, otherwise waiting 1 second and then 2 seconds), and after network errors and timeouts. Pipeline runs disable internal retries so the pipeline rate controller manages backoff once.
 
 Failures:
 

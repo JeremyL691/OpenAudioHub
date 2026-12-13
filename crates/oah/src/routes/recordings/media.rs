@@ -43,7 +43,8 @@ pub async fn probe(ffprobe: &Path, file: &Path) -> Option<Probe> {
 
 /// Runs a command with no input or output. True when it exits successfully.
 pub async fn run(cmd: &mut Command) -> bool {
-    cmd.stdin(Stdio::null())
+    cmd.kill_on_drop(true)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()

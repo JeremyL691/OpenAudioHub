@@ -4,13 +4,14 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use axum::body::Bytes;
+use futures_util::future::BoxFuture;
 use reqwest::multipart::{Form, Part};
 use serde_json::{Value, json};
 use tokio::process::Command;
+use tokio_util::io::ReaderStream;
 
 use super::diarize::{self, Speakers};
-use super::{Options, Segment, Transcript};
+use super::{Options, Segment, Transcript, gemini_files, profiles};
 use crate::AppState;
 use crate::ai::{self, AiError, ChatOptions, Provider};
 use crate::config;
@@ -24,9 +25,55 @@ const MIN_BITRATE_KBPS: u64 = 6;
 /// Longest part sent to a diarizing model, in seconds.
 const PART_SECONDS: f64 = 1199.0;
 const CHAT_BUDGET: u32 = 16_384;
-const GEMINI_MAX_BYTES: u64 = 20 * 1024 * 1024;
+/// Maximum raw audio bytes for Gemini base64 `inlineData` so the encoded JSON body stays under 20 MiB.
+const GEMINI_INLINE_MAX_RAW_BYTES: u64 = 14 * 1024 * 1024;
+/// Multipart uploads larger than 8 MiB stream from disk instead of buffering the full file in RAM.
+const STREAM_UPLOAD_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
 const ELEVEN_MAX_BYTES: u64 = 128 * 1024 * 1024;
 const ELEVEN_MAX_RESPONSE: usize = 32 * 1024 * 1024;
+
+/// Error code returned when a pre-flight gate aborts a send before any business HTTP call.
+pub const PREFLIGHT_ABORTED: &str = "PREFLIGHT_ABORTED";
+/// Error code returned when a pre-flight gate detects an active provider cooldown before sending.
+pub const PREFLIGHT_COOLDOWN: &str = "PREFLIGHT_COOLDOWN";
+
+/// Decision from an outbound pre-flight gate evaluated immediately before a business HTTP send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateDecision {
+    Proceed,
+    Aborted,
+    CoolingDown,
+}
+
+/// Async pre-flight gate evaluated before each outbound transcription business HTTP request
+/// (including between Gemini Files upload completion and inference). Remote cleanup `DELETE`
+/// requests bypass this gate so temporary remote files are always removed.
+pub trait SendGate: Send + Sync {
+    fn before_send(&self) -> BoxFuture<'_, GateDecision>;
+}
+
+async fn check_gate(gate: Option<&dyn SendGate>) -> Result<(), AiError> {
+    let Some(gate) = gate else {
+        return Ok(());
+    };
+    match gate.before_send().await {
+        GateDecision::Proceed => Ok(()),
+        GateDecision::Aborted => Err(AiError {
+            code: PREFLIGHT_ABORTED,
+            message: "Request cancelled before send.".into(),
+            retryable: false,
+            http_status: None,
+            retry_after_ms: None,
+        }),
+        GateDecision::CoolingDown => Err(AiError {
+            code: PREFLIGHT_COOLDOWN,
+            message: "Provider cooldown is active.".into(),
+            retryable: true,
+            http_status: None,
+            retry_after_ms: None,
+        }),
+    }
+}
 
 /// Sends one audio file to the provider and parses the answer.
 pub async fn transcribe_file(
@@ -35,9 +82,19 @@ pub async fn transcribe_file(
     path: &Path,
     options: &Options,
 ) -> Result<Transcript, AiError> {
-    let max_bytes = config::number("WHISPER_MAX_BYTES", DEFAULT_MAX_BYTES, 1, MAX_UPLOAD_BYTES)
-        .unwrap_or(DEFAULT_MAX_BYTES);
-    transcribe_file_with_limit(state, provider, path, options, max_bytes).await
+    transcribe_file_with_gate(state, provider, path, options, None).await
+}
+
+/// Sends one audio file to the provider, checking `gate` right before every outbound business
+/// HTTP request (never blocking remote cleanup `DELETE` calls).
+pub async fn transcribe_file_with_gate(
+    state: &AppState,
+    provider: &Provider,
+    path: &Path,
+    options: &Options,
+    gate: Option<&dyn SendGate>,
+) -> Result<Transcript, AiError> {
+    transcribe_file_with_limit(state, provider, path, options, None, gate).await
 }
 
 async fn transcribe_file_with_limit(
@@ -45,7 +102,8 @@ async fn transcribe_file_with_limit(
     provider: &Provider,
     path: &Path,
     options: &Options,
-    max_bytes: u64,
+    max_bytes: Option<u64>,
+    gate: Option<&dyn SendGate>,
 ) -> Result<Transcript, AiError> {
     ai::validate_runtime_provider(provider)?;
     let timeout = Duration::from_millis(
@@ -55,18 +113,52 @@ async fn transcribe_file_with_limit(
         .await
         .map_err(|_| failed("Could not create a work folder."))?;
     if provider.name == "Google Gemini" {
-        gemini_style(state, provider, path, options, timeout, &work).await
+        gemini_style(state, provider, path, options, timeout, &work, gate).await
     } else if provider.name == "ElevenLabs" {
-        eleven_style(provider, path, options, timeout).await
+        eleven_style(provider, path, options, timeout, gate).await
     } else if provider.preset().is_some_and(|p| p.chat_transcription) {
-        chat_style(state, provider, path, options, timeout, &work).await
+        chat_style(state, provider, path, options, timeout, &work, gate).await
     } else if provider.name == "Ollama" {
-        whisper_style(provider, path, options, timeout, &work, state, max_bytes).await
+        whisper_style(
+            provider, path, options, timeout, &work, state, max_bytes, gate,
+        )
+        .await
     } else if options.model.contains("diarize") && options.diarize {
-        diarized_style(state, provider, path, options, timeout, &work).await
+        diarized_style(state, provider, path, options, timeout, &work, gate).await
     } else {
-        whisper_style(provider, path, options, timeout, &work, state, max_bytes).await
+        whisper_style(
+            provider, path, options, timeout, &work, state, max_bytes, gate,
+        )
+        .await
     }
+}
+
+enum GeminiAudio<'a> {
+    Inline { data: &'a str, mime: &'a str },
+    FileUri { uri: &'a str, mime: &'a str },
+}
+
+async fn prepare_gemini_inline(
+    state: &AppState,
+    path: &Path,
+    mime: &'static str,
+    size: u64,
+    work: &Workdir,
+) -> Result<(String, &'static str), AiError> {
+    let (send_path, fallback_mime) = if size > GEMINI_INLINE_MAX_RAW_BYTES {
+        let Some(compressed) = gemini_compress(state, path, work).await else {
+            return Err(failed(
+                "Audio exceeds Google Gemini's 20 MB inline request limit after base64 encoding.",
+            ));
+        };
+        (compressed, "audio/ogg")
+    } else {
+        (path.to_path_buf(), mime)
+    };
+    let bytes = tokio::fs::read(&send_path)
+        .await
+        .map_err(|_| failed("Could not read the audio file."))?;
+    Ok((base64(&bytes), fallback_mime))
 }
 
 async fn gemini_style(
@@ -76,132 +168,171 @@ async fn gemini_style(
     options: &Options,
     timeout: Duration,
     work: &Workdir,
+    gate: Option<&dyn SendGate>,
 ) -> Result<Transcript, AiError> {
-    let size = file_size(path).await?;
-    let (send_path, mime) = if size > GEMINI_MAX_BYTES {
-        let Some(compressed) = gemini_compress(state, path, work).await else {
-            return Err(failed("Audio over 20 MB cannot be sent to Google Gemini."));
-        };
-        (compressed, "audio/ogg")
-    } else {
-        let mime = match mime_for(path) {
-            "application/octet-stream" => {
-                return Err(failed("Google Gemini does not support this audio type."));
-            }
-            "audio/mpeg" => "audio/mp3",
-            m => m,
-        };
-        (path.to_path_buf(), mime)
-    };
-    let bytes = tokio::fs::read(&send_path)
-        .await
-        .map_err(|_| failed("Could not read the audio file."))?;
-    let encoded = base64(&bytes);
+    ai::gemini_base_url(&provider.base_url, provider.allow_local_base)?;
     let model = if options.model.is_empty() {
         "gemini-2.5-flash"
     } else {
         &options.model
     };
-    let req_timeout = timeout;
-
-    if model.contains("transcribe")
-        || model.starts_with("gemini-3")
-        || model.starts_with("gemini-4")
-    {
-        for interaction_model in [model, "gemini-3.8-flash", "gemini-3.5-flash-lite"] {
-            match gemini_interactions(
-                provider,
-                interaction_model,
-                mime,
-                &encoded,
-                options,
-                req_timeout,
-            )
-            .await
-            {
-                Ok(transcript) => return Ok(transcript),
-                Err(e) if matches!(e.code, "AI_AUTH_FAILED" | "INVALID_INPUT") => return Err(e),
-                Err(_) => {}
-            }
+    let mime = match mime_for(path) {
+        "application/octet-stream" => {
+            return Err(failed("Google Gemini does not support this audio type."));
         }
+        "audio/mpeg" => "audio/mp3",
+        m => m,
+    };
+    let size = file_size(path).await?;
+    let profile = profiles::resolve(provider, model);
+
+    let mut uploaded: Option<(gemini_files::UploadedFile, gemini_files::RemoteFileGuard)> = None;
+    let mut inline_encoded = String::new();
+    let mut inline_mime = mime;
+
+    let prefer_files = profile.use_files_api && size > gemini_files::FILES_API_THRESHOLD_BYTES;
+    if prefer_files {
+        check_gate(gate).await?;
+        let display = upload_name(&options.filename, path);
+        match gemini_files::upload(provider, path, mime, &display, timeout).await {
+            Ok((file, guard)) => {
+                uploaded = Some((file, guard));
+            }
+            Err(gemini_files::UploadError::Unsupported) => {
+                // Only fall back to inlineData when the initial upload endpoint itself is unsupported.
+                let (encoded, chosen_mime) =
+                    prepare_gemini_inline(state, path, mime, size, work).await?;
+                inline_encoded = encoded;
+                inline_mime = chosen_mime;
+            }
+            Err(gemini_files::UploadError::Failed(e)) => return Err(e),
+        }
+    } else {
+        let (encoded, chosen_mime) = prepare_gemini_inline(state, path, mime, size, work).await?;
+        inline_encoded = encoded;
+        inline_mime = chosen_mime;
     }
 
+    let result = match check_gate(gate).await {
+        Err(e) => Err(e),
+        Ok(()) => {
+            let audio = match &uploaded {
+                Some((file, _)) => GeminiAudio::FileUri {
+                    uri: &file.uri,
+                    mime: &file.mime_type,
+                },
+                None => GeminiAudio::Inline {
+                    data: &inline_encoded,
+                    mime: inline_mime,
+                },
+            };
+
+            if model.contains("transcribe")
+                || model.starts_with("gemini-3")
+                || model.starts_with("gemini-4")
+            {
+                match gemini_interactions(provider, model, &audio, options, timeout).await {
+                    Ok(transcript) => Ok(transcript),
+                    Err(e) if !model.contains("transcribe") && e.http_status == Some(404) => {
+                        match check_gate(gate).await {
+                            Ok(()) => {
+                                gemini_generate_content(provider, model, &audio, options, timeout)
+                                    .await
+                            }
+                            Err(gate_err) => Err(gate_err),
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                gemini_generate_content(provider, model, &audio, options, timeout).await
+            }
+        }
+    };
+
+    if let Some((_, guard)) = uploaded {
+        if result.is_ok() {
+            guard.cleanup().await;
+        } else {
+            // Return fatal/429/preflight errors immediately while DELETE runs unblocked in background.
+            guard.cleanup_in_background();
+        }
+    }
+    result
+}
+
+async fn gemini_generate_content(
+    provider: &Provider,
+    model: &str,
+    audio: &GeminiAudio<'_>,
+    options: &Options,
+    timeout: Duration,
+) -> Result<Transcript, AiError> {
     let mut prompt = String::from(
         "Transcribe the attached audio verbatim. Output only the transcript text. If there is no speech, output nothing.",
     );
     if let Some(language) = &options.language {
         prompt.push_str(&format!(" The audio language is {language}."));
     }
-    let body = json!({"contents":[{"parts":[{"text":prompt},{"inlineData":{"mimeType":mime,"data":encoded}}]}]});
-    let mut candidates: Vec<&str> = Vec::new();
-    if !model.contains("transcribe") {
-        candidates.push(model);
-    }
-    for fallback in ["gemini-2.5-flash", "gemini-2.5-flash-lite"] {
-        if !candidates.contains(&fallback) {
-            candidates.push(fallback);
+    let audio_part = match audio {
+        GeminiAudio::Inline { data, mime } => {
+            json!({ "inlineData": { "mimeType": mime, "data": data } })
         }
-    }
-
-    let mut last_err: Option<AiError> = None;
-    for candidate in candidates {
-        let endpoint = ai::gemini_endpoint_for(
-            &provider.base_url,
-            candidate,
-            "generateContent",
-            provider.allow_local_base,
-        )?;
-        let http = ai::gemini_client_for(&endpoint, provider.allow_local_base).await?;
-        let res = http
-            .post(&endpoint)
-            .header("x-goog-api-key", &provider.api_key)
-            .timeout(req_timeout)
-            .json(&body)
-            .send()
-            .await;
-        match res {
-            Ok(resp) if resp.status().is_success() => {
-                let value: Value = resp.json().await.map_err(ai::upstream_error)?;
-                let raw_text = value["candidates"][0]["content"]["parts"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|part| part.get("thought").and_then(Value::as_bool) != Some(true))
-                    .filter_map(|part| part["text"].as_str())
-                    .collect::<Vec<_>>()
-                    .join("")
-                    .trim()
-                    .to_owned();
-                let text = if matches!(
-                    raw_text.as_str(),
-                    "(Silence)" | "[Silence]" | "(silence)" | "[silence]"
-                ) {
-                    String::new()
-                } else {
-                    raw_text
-                };
-                return Ok(Transcript {
-                    text,
-                    language: options.language.clone(),
-                    segments: Vec::new(),
-                });
-            }
-            Ok(resp) => {
-                let status = resp.status();
-                let err_body = ai::read_error_body(resp).await;
-                let err =
-                    ai::status_error_with_body(status, err_body.as_deref(), &provider.api_key);
-                if err.code == "AI_AUTH_FAILED" {
-                    return Err(err);
-                }
-                last_err = Some(err);
-            }
-            Err(e) => {
-                last_err = Some(ai::upstream_error(e));
-            }
+        GeminiAudio::FileUri { uri, mime } => {
+            json!({ "fileData": { "mimeType": mime, "fileUri": uri } })
         }
+    };
+    let body = json!({ "contents": [{ "parts": [{ "text": prompt }, audio_part] }] });
+    let endpoint = ai::gemini_endpoint_for(
+        &provider.base_url,
+        model,
+        "generateContent",
+        provider.allow_local_base,
+    )?;
+    let http = ai::gemini_client_for(&endpoint, provider.allow_local_base).await?;
+    let resp = http
+        .post(&endpoint)
+        .header("x-goog-api-key", &provider.api_key)
+        .timeout(timeout)
+        .json(&body)
+        .send()
+        .await
+        .map_err(ai::upstream_error)?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let err_body = ai::read_error_body(resp).await;
+        return Err(ai::status_error_with_response(
+            status,
+            &headers,
+            err_body.as_deref(),
+            &provider.api_key,
+        ));
     }
-    Err(last_err.unwrap_or_else(|| failed("Google Gemini transcription failed.")))
+    let value: Value = resp.json().await.map_err(ai::upstream_error)?;
+    let raw_text = value["candidates"][0]["content"]["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|part| part.get("thought").and_then(Value::as_bool) != Some(true))
+        .filter_map(|part| part["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("")
+        .trim()
+        .to_owned();
+    let text = if matches!(
+        raw_text.as_str(),
+        "(Silence)" | "[Silence]" | "(silence)" | "[silence]"
+    ) {
+        String::new()
+    } else {
+        raw_text
+    };
+    Ok(Transcript {
+        text,
+        language: options.language.clone(),
+        segments: Vec::new(),
+    })
 }
 
 fn normalize_gemini_language(raw: &str) -> Option<String> {
@@ -228,8 +359,7 @@ fn normalize_gemini_language(raw: &str) -> Option<String> {
 async fn gemini_interactions(
     provider: &Provider,
     model: &str,
-    mime: &str,
-    encoded_audio: &str,
+    audio: &GeminiAudio<'_>,
     options: &Options,
     timeout: Duration,
 ) -> Result<Transcript, AiError> {
@@ -237,6 +367,18 @@ async fn gemini_interactions(
         format!("models/{model}")
     } else {
         model.to_owned()
+    };
+    let audio_input = match audio {
+        GeminiAudio::Inline { data, mime } => json!({
+            "type": "audio",
+            "data": data,
+            "mime_type": mime
+        }),
+        GeminiAudio::FileUri { uri, mime } => json!({
+            "type": "audio",
+            "uri": uri,
+            "mime_type": mime
+        }),
     };
     let body = if model.contains("transcribe") {
         let lang_codes: Vec<String> = options
@@ -264,13 +406,7 @@ async fn gemini_interactions(
         json!({
             "model": model_id,
             "store": false,
-            "input": [
-                {
-                    "type": "audio",
-                    "data": encoded_audio,
-                    "mime_type": mime
-                }
-            ],
+            "input": [audio_input],
             "generation_config": {
                 "transcription_config": transcription_config
             }
@@ -287,7 +423,7 @@ async fn gemini_interactions(
             "store": false,
             "input": [
                 { "type": "text", "text": prompt },
-                { "type": "audio", "data": encoded_audio, "mime_type": mime }
+                audio_input
             ]
         })
     };
@@ -309,9 +445,11 @@ async fn gemini_interactions(
         return parse_gemini_interaction(&value, options);
     }
     let status = res.status();
+    let headers = res.headers().clone();
     let err_body = ai::read_error_body(res).await;
-    Err(ai::status_error_with_body(
+    Err(ai::status_error_with_response(
         status,
+        &headers,
         err_body.as_deref(),
         &provider.api_key,
     ))
@@ -430,6 +568,7 @@ async fn eleven_style(
     path: &Path,
     options: &Options,
     timeout: Duration,
+    gate: Option<&dyn SendGate>,
 ) -> Result<Transcript, AiError> {
     let size = file_size(path).await?;
     if size > ELEVEN_MAX_BYTES {
@@ -437,6 +576,8 @@ async fn eleven_style(
             code: "FILE_TOO_LARGE",
             message: "The audio file exceeds ElevenLabs' 128 MB limit.".into(),
             retryable: false,
+            http_status: None,
+            retry_after_ms: None,
         });
     }
     let language = options
@@ -452,22 +593,13 @@ async fn eleven_style(
     if speaker_count.is_some_and(|n| !(1..=32).contains(&n)) {
         return Err(failed("Speaker count must be between 1 and 32."));
     }
-    // Shared buffer: each attempt clones the handle, not the audio.
-    let bytes: Bytes = tokio::fs::read(path)
-        .await
-        .map(Bytes::from)
-        .map_err(|_| failed("Could not read the audio file."))?;
     let filename = upload_name(&options.filename, path);
+    let max_internal_retries = if options.managed_retries { 0 } else { 2 };
     let mut attempt = 0;
     loop {
+        let file_part = audio_file_part(path, size, &filename, mime_for(path)).await?;
         let mut form = Form::new()
-            .part(
-                "file",
-                Part::stream_with_length(reqwest::Body::from(bytes.clone()), bytes.len() as u64)
-                    .file_name(filename.clone())
-                    .mime_str(mime_for(path))
-                    .map_err(|_| failed("Could not prepare the audio file."))?,
-            )
+            .part("file", file_part)
             .text(
                 "model_id",
                 if options.model.is_empty() {
@@ -485,6 +617,7 @@ async fn eleven_style(
         if let Some(n) = speaker_count {
             form = form.text("num_speakers", n.to_string());
         }
+        check_gate(gate).await?;
         let response = ai::no_redirect_client()
             .post(format!("{}/speech-to-text", provider.base_url))
             .header("xi-api-key", &provider.api_key)
@@ -495,23 +628,31 @@ async fn eleven_style(
         let response = match response {
             Ok(r) if r.status().is_success() => r,
             Ok(r)
-                if attempt < 2
+                if attempt < max_internal_retries
                     && matches!(r.status().as_u16(), 429 | 500 | 502 | 503 | 504 | 524) =>
             {
+                let err = ai::status_error_with_headers(r.status(), r.headers());
                 attempt += 1;
-                tokio::time::sleep(Duration::from_secs(1 << (attempt - 1))).await;
+                let wait = err
+                    .retry_after_ms
+                    .map(Duration::from_millis)
+                    .unwrap_or_else(|| Duration::from_secs(1 << (attempt - 1)))
+                    .min(Duration::from_secs(10));
+                tokio::time::sleep(wait).await;
                 continue;
             }
             Ok(r) => {
                 let status = r.status();
+                let headers = r.headers().clone();
                 let err_body = ai::read_error_body(r).await;
-                return Err(ai::status_error_with_body(
+                return Err(ai::status_error_with_response(
                     status,
+                    &headers,
                     err_body.as_deref(),
                     &provider.api_key,
                 ));
             }
-            Err(_) if attempt < 2 => {
+            Err(_) if attempt < max_internal_retries => {
                 attempt += 1;
                 tokio::time::sleep(Duration::from_secs(1 << (attempt - 1))).await;
                 continue;
@@ -544,6 +685,8 @@ async fn eleven_style(
                 code: "AI_EMPTY_RESPONSE",
                 message: "The provider returned an empty answer.".into(),
                 retryable: false,
+                http_status: None,
+                retry_after_ms: None,
             });
         }
         let detected = value["language_code"]
@@ -659,6 +802,8 @@ fn failed(message: &str) -> AiError {
         code: "TRANSCRIPTION_FAILED",
         message: message.to_owned(),
         retryable: false,
+        http_status: None,
+        retry_after_ms: None,
     }
 }
 
@@ -687,6 +832,7 @@ impl Drop for Workdir {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn whisper_style(
     provider: &Provider,
     path: &Path,
@@ -694,9 +840,11 @@ async fn whisper_style(
     timeout: Duration,
     work: &Workdir,
     state: &AppState,
-    max_bytes: u64,
+    max_bytes: Option<u64>,
+    gate: Option<&dyn SendGate>,
 ) -> Result<Transcript, AiError> {
-    let (upload, mime) = upload_copy_with_limit(state, provider, path, work, max_bytes).await?;
+    let (upload, mime) =
+        upload_copy_with_limit(state, provider, &options.model, path, work, max_bytes).await?;
     let lower_model = options.model.to_ascii_lowercase();
     let format = if lower_model.starts_with("gpt-4o") || lower_model.contains("voxtral") {
         "json"
@@ -724,6 +872,7 @@ async fn whisper_style(
         "/audio/transcriptions",
         file_form(&upload, &name, mime, fields).await?,
         timeout,
+        gate,
     )
     .await?;
     let mut transcript = whisper_transcript(&reply, format == "verbose_json");
@@ -763,48 +912,264 @@ fn strip_sensevoice_tags(text: &str) -> String {
 }
 
 /// Reads a whisper style answer. Timings come from `segments`, which only verbose_json carries.
+/// Filters obvious Whisper silence hallucinations using segment confidence metrics and loop checks.
 fn whisper_transcript(reply: &Value, verbose: bool) -> Transcript {
+    if !verbose {
+        return Transcript {
+            text: reply["text"].as_str().unwrap_or_default().trim().to_owned(),
+            language: None,
+            segments: Vec::new(),
+        };
+    }
+    let language = reply["language"].as_str().map(str::to_owned);
+    let Some(items) = reply["segments"].as_array() else {
+        return Transcript {
+            text: reply["text"].as_str().unwrap_or_default().trim().to_owned(),
+            language,
+            segments: Vec::new(),
+        };
+    };
+    let (segments, dropped) = filter_whisper_segments(items);
+    let text = if dropped == 0 {
+        reply["text"].as_str().unwrap_or_default().trim().to_owned()
+    } else {
+        segments
+            .iter()
+            .map(|s| s.text.trim())
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
     Transcript {
-        text: reply["text"].as_str().unwrap_or_default().trim().to_owned(),
-        language: if verbose {
-            reply["language"].as_str().map(str::to_owned)
-        } else {
-            None
-        },
-        segments: if verbose {
-            raw_segments(reply)
-        } else {
-            Vec::new()
-        },
+        text,
+        language,
+        segments,
     }
 }
 
-/// The file to upload: the original when it fits, else a mono Opus copy at the highest bitrate
-/// that fits. Ollama strictly requires WAV audio and never falls back to MP3/OGG.
+fn filter_whisper_segments(items: &[Value]) -> (Vec<Segment>, usize) {
+    let mut kept: Vec<Segment> = Vec::with_capacity(items.len());
+    let mut dropped = 0usize;
+    let mut last_norm = String::new();
+    let mut repeat_run = 0usize;
+
+    for s in items {
+        let text = s["text"].as_str().unwrap_or_default();
+        if is_whisper_hallucination_segment(s, text) {
+            dropped += 1;
+            continue;
+        }
+        let no_speech = s["no_speech_prob"].as_f64();
+        let avg_logprob = s["avg_logprob"].as_f64();
+        let norm = normalize_hallucination_text(text);
+        if !norm.is_empty() && norm == last_norm && norm.split_whitespace().count() <= 8 {
+            repeat_run += 1;
+            // Missing confidence metrics are never treated as low confidence.
+            let low_conf =
+                no_speech.is_some_and(|p| p > 0.5) || avg_logprob.is_some_and(|lp| lp < -0.8);
+            if repeat_run >= 4 && low_conf {
+                dropped += 1;
+                continue;
+            }
+        } else {
+            last_norm = norm;
+            repeat_run = 1;
+        }
+        kept.push(Segment {
+            start: s["start"].as_f64().unwrap_or(0.0),
+            end: s["end"].as_f64().unwrap_or(0.0),
+            text: text.to_owned(),
+            speaker: s["speaker"].as_str().map(str::to_owned),
+        });
+    }
+    (kept, dropped)
+}
+
+fn is_whisper_hallucination_segment(seg: &Value, text: &str) -> bool {
+    let no_speech = seg["no_speech_prob"].as_f64();
+    let avg_logprob = seg["avg_logprob"].as_f64();
+    let compression = seg["compression_ratio"].as_f64();
+
+    if no_speech.is_some_and(|p| p > 0.95) && avg_logprob.is_none_or(|lp| lp < -0.5) {
+        return true;
+    }
+    if no_speech.is_some_and(|p| p > 0.85) && avg_logprob.is_some_and(|lp| lp < -1.0) {
+        return true;
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Whole-segment deletion requires explicit silence or low-confidence evidence; absent metrics
+    // or high-confidence speech are never discarded.
+    let low_confidence =
+        no_speech.is_some_and(|p| p > 0.5) || avg_logprob.is_some_and(|lp| lp < -0.8);
+    if !low_confidence {
+        return false;
+    }
+    if compression.is_some_and(|cr| cr > 2.6) {
+        return true;
+    }
+    if is_pure_repetitive_loop(trimmed) {
+        return true;
+    }
+    is_known_hallucination_phrase(trimmed)
+}
+
+fn normalize_hallucination_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last_space = true;
+    for ch in text.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            last_space = false;
+        } else if !last_space {
+            out.push(' ');
+            last_space = true;
+        }
+    }
+    out.trim().to_owned()
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF
+    )
+}
+
+/// Returns true only when the entire segment consists exclusively of repetitions of one phrase
+/// (zero unique non-repeated tokens), so segments containing any distinct substantive word are
+/// preserved.
+fn is_pure_repetitive_loop(text: &str) -> bool {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for ch in text.chars() {
+        if is_cjk_char(ch) {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+            tokens.push(ch.to_lowercase().to_string());
+        } else if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                cur.push(lc);
+            }
+        } else if !cur.is_empty() {
+            tokens.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    let n = tokens.len();
+    if n < 4 {
+        return false;
+    }
+    for phrase_len in 1..=6.min(n / 4) {
+        if !n.is_multiple_of(phrase_len) {
+            continue;
+        }
+        let reps = n / phrase_len;
+        let min_reps = if phrase_len == 1 { 5 } else { 4 };
+        if reps < min_reps {
+            continue;
+        }
+        let pat = &tokens[..phrase_len];
+        if tokens.chunks_exact(phrase_len).all(|chunk| chunk == pat) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_known_hallucination_phrase(text: &str) -> bool {
+    let norm = normalize_hallucination_text(text);
+    if norm.is_empty() {
+        return false;
+    }
+    const SUBTITLE_WATERMARKS: &[&str] = &[
+        "subtitles by the amara org community",
+        "mbc 뉴스",
+        "请不吝点赞 订阅 转发 打赏支持明镜与点点栏目",
+        "请不吝点赞订阅转发打赏支持明镜与点点栏目",
+        "由 amara org 社群提供的字幕",
+        "由amara org社群提供的字幕",
+    ];
+    let norm_chars = norm.chars().filter(|c| !c.is_whitespace()).count();
+    if SUBTITLE_WATERMARKS.iter().any(|p| {
+        norm == *p
+            || (norm.contains(p) && {
+                let p_chars = p.chars().filter(|c| !c.is_whitespace()).count();
+                p_chars * 100 >= norm_chars.max(1) * 85
+            })
+    }) {
+        return true;
+    }
+    const OUTRO_BOILERPLATE: &[&str] = &[
+        "thank you for watching",
+        "thanks for watching",
+        "please subscribe",
+        "subscribe to my channel",
+        "like and subscribe",
+        "感谢观看",
+        "谢谢观看",
+        "谢谢收看",
+        "感谢收看",
+        "ご視聴ありがとうございました",
+    ];
+    OUTRO_BOILERPLATE.contains(&norm.as_str())
+}
+
+#[cfg(test)]
+async fn upload_copy(
+    state: &AppState,
+    provider: &Provider,
+    model: &str,
+    path: &Path,
+    work: &Workdir,
+) -> Result<(PathBuf, &'static str), AiError> {
+    upload_copy_with_limit(state, provider, model, path, work, None).await
+}
+
+/// The file to upload: honors hard WAV contracts (Ollama), sends the original when it fits,
+/// otherwise produces a mono Opus copy at the highest bitrate that fits.
 async fn upload_copy_with_limit(
     state: &AppState,
     provider: &Provider,
+    model: &str,
     path: &Path,
     work: &Workdir,
-    limit: u64,
+    limit_override: Option<u64>,
 ) -> Result<(PathBuf, &'static str), AiError> {
-    if provider.name == "Ollama" {
-        if mime_for(path) == "audio/wav" && file_size(path).await? <= limit {
-            return Ok((path.to_path_buf(), "audio/wav"));
-        }
-        let wav = work.file("upload.wav");
-        if !to_wav(state, path, &wav).await {
-            return Err(failed("Could not convert audio to WAV for Ollama."));
-        }
-        if file_size(&wav).await? > limit {
+    let profile = profiles::resolve(provider, model);
+    if provider.name == "Ollama" || profile.upload_codec == profiles::UploadCodec::Wav {
+        let wav_limit = limit_override.unwrap_or(profile.max_bytes);
+        let wav_path = if mime_for(path) == "audio/wav" {
+            path.to_path_buf()
+        } else {
+            let dst = work.file("upload.wav");
+            if !to_wav(state, path, &dst).await {
+                return Err(failed("Could not convert audio to WAV for upload."));
+            }
+            dst
+        };
+        if file_size(&wav_path).await? > wav_limit {
             return Err(AiError {
                 code: "FILE_TOO_LARGE",
-                message: "Converted WAV audio exceeds the upload limit for Ollama.".into(),
+                message: "The WAV audio exceeds the provider's upload size limit.".into(),
                 retryable: false,
+                http_status: None,
+                retry_after_ms: None,
             });
         }
-        return Ok((wav, "audio/wav"));
+        return Ok((wav_path, "audio/wav"));
     }
+    let limit = limit_override.unwrap_or_else(|| {
+        config::number("WHISPER_MAX_BYTES", DEFAULT_MAX_BYTES, 1, MAX_UPLOAD_BYTES)
+            .unwrap_or(DEFAULT_MAX_BYTES)
+    });
     if file_size(path).await? <= limit {
         return Ok((path.to_path_buf(), mime_for(path)));
     }
@@ -873,14 +1238,33 @@ async fn diarized_style(
     options: &Options,
     timeout: Duration,
     work: &Workdir,
+    gate: Option<&dyn SendGate>,
 ) -> Result<Transcript, AiError> {
-    let mp3 = work.file("audio.mp3");
-    if !media::to_mp3(&state.config.ffmpeg, path, &mp3).await {
-        return Err(failed("Could not convert the audio to mp3."));
-    }
-    let total = media::probe(&state.config.ffprobe, &mp3)
-        .await
-        .map_or(0.0, |p| p.duration_ms as f64 / 1000.0);
+    let existing_mp3 = if mime_for(path) == "audio/mpeg"
+        && file_size(path)
+            .await
+            .is_ok_and(|sz| sz <= DEFAULT_MAX_BYTES)
+    {
+        media::probe(&state.config.ffprobe, path)
+            .await
+            .filter(|p| p.codec == "mp3")
+            .map(|p| (path.to_path_buf(), p.duration_ms as f64 / 1000.0))
+    } else {
+        None
+    };
+    let (mp3, total) = match existing_mp3 {
+        Some(pair) => pair,
+        None => {
+            let converted = work.file("audio.mp3");
+            if !media::to_mp3(&state.config.ffmpeg, path, &converted).await {
+                return Err(failed("Could not convert the audio to mp3."));
+            }
+            let duration = media::probe(&state.config.ffprobe, &converted)
+                .await
+                .map_or(0.0, |p| p.duration_ms as f64 / 1000.0);
+            (converted, duration)
+        }
+    };
     let split = split_points(total);
     let title = safe_upload_stem(&options.filename);
     let mut speakers = Speakers::default();
@@ -898,6 +1282,15 @@ async fn diarized_style(
             }
             (part, upload_label)
         };
+        if file_size(&file).await? > MAX_UPLOAD_BYTES {
+            return Err(AiError {
+                code: "FILE_TOO_LARGE",
+                message: "The diarization audio part exceeds the 25 MB upload limit.".into(),
+                retryable: false,
+                http_status: None,
+                retry_after_ms: None,
+            });
+        }
         let mut fields = vec![
             ("model", options.model.clone()),
             ("response_format", "diarized_json".to_owned()),
@@ -911,6 +1304,7 @@ async fn diarized_style(
             "/audio/transcriptions",
             file_form(&file, &name, "audio/mpeg", fields).await?,
             timeout,
+            gate,
         )
         .await?;
         let turns = diarize::turns(&raw_segments(&reply), start, &mut speakers);
@@ -958,6 +1352,7 @@ async fn chat_style(
     options: &Options,
     timeout: Duration,
     work: &Workdir,
+    gate: Option<&dyn SendGate>,
 ) -> Result<Transcript, AiError> {
     let ext = path
         .extension()
@@ -990,7 +1385,8 @@ async fn chat_style(
             { "type": "input_audio", "input_audio": { "data": base64(&bytes), "format": format } }
         ]
     }]);
-    let text = ai::chat_with_model(
+    check_gate(gate).await?;
+    let reply = ai::chat_complete_with_model(
         provider,
         &options.model,
         messages,
@@ -1001,8 +1397,17 @@ async fn chat_style(
         },
     )
     .await?;
+    if reply.finish_reason.as_deref() == Some("length") {
+        return Err(AiError {
+            code: "AI_TRUNCATED_RESPONSE",
+            message: "The provider truncated the transcript at its output token limit.".into(),
+            retryable: false,
+            http_status: None,
+            retry_after_ms: None,
+        });
+    }
     Ok(Transcript {
-        text,
+        text: reply.text,
         language: options.language.clone(),
         segments: Vec::new(),
     })
@@ -1013,7 +1418,9 @@ async fn post_form(
     path: &str,
     form: Form,
     timeout: Duration,
+    gate: Option<&dyn SendGate>,
 ) -> Result<Value, AiError> {
+    check_gate(gate).await?;
     let req = ai::with_provider_headers_for(
         ai::with_bearer_auth(
             ai::client().post(format!("{}{path}", provider.base_url)),
@@ -1031,9 +1438,11 @@ async fn post_form(
         .map_err(ai::upstream_error)?;
     if !res.status().is_success() {
         let status = res.status();
+        let headers = res.headers().clone();
         let err_body = ai::read_error_body(res).await;
-        return Err(ai::status_error_with_body(
+        return Err(ai::status_error_with_response(
             status,
+            &headers,
             err_body.as_deref(),
             &provider.api_key,
         ));
@@ -1048,22 +1457,37 @@ fn upload_name(title: &str, upload: &Path) -> String {
     format!("{safe}.{ext}")
 }
 
+async fn audio_file_part(path: &Path, size: u64, name: &str, mime: &str) -> Result<Part, AiError> {
+    let part = if size > STREAM_UPLOAD_THRESHOLD_BYTES {
+        let file = tokio::fs::File::open(path)
+            .await
+            .map_err(|_| failed("Could not read the audio file."))?;
+        Part::stream_with_length(
+            reqwest::Body::wrap_stream(ReaderStream::with_capacity(file, 256 * 1024)),
+            size,
+        )
+    } else {
+        let bytes = tokio::fs::read(path)
+            .await
+            .map_err(|_| failed("Could not read the audio file."))?;
+        Part::bytes(bytes)
+    };
+    part.file_name(name.to_owned())
+        .mime_str(mime)
+        .map_err(|_| failed("Could not prepare the audio file."))
+}
+
 async fn file_form(
     path: &Path,
     name: &str,
     mime: &str,
     fields: Vec<(&'static str, String)>,
 ) -> Result<Form, AiError> {
-    let bytes = tokio::fs::read(path)
-        .await
-        .map_err(|_| failed("Could not read the audio file."))?;
-    let file = Part::bytes(bytes)
-        .file_name(name.to_owned())
-        .mime_str(mime)
-        .map_err(|_| failed("Could not prepare the audio file."))?;
+    let size = file_size(path).await?;
+    let part = audio_file_part(path, size, name, mime).await?;
     Ok(fields
         .into_iter()
-        .fold(Form::new().part("file", file), |form, (name, value)| {
+        .fold(Form::new().part("file", part), |form, (name, value)| {
             form.text(name, value)
         }))
 }
@@ -1110,7 +1534,7 @@ async fn gemini_compress(state: &AppState, src: &Path, work: &Workdir) -> Option
             return None;
         }
         let size = file_size(&out).await.ok()?;
-        if size > 0 && size <= GEMINI_MAX_BYTES {
+        if size > 0 && size <= GEMINI_INLINE_MAX_RAW_BYTES {
             return Some(out);
         }
         if kbps <= MIN_BITRATE_KBPS {
@@ -1244,6 +1668,51 @@ mod tests {
     }
 
     #[test]
+    fn verbose_json_filters_whisper_silence_hallucinations_and_loops() {
+        let reply = json!({
+            "language": "en",
+            "text": "Actual speech. Phantom silence. Repeating loop. Outro.",
+            "segments": [
+                {
+                    "start": 0.0, "end": 2.0,
+                    "text": " Actual speech.",
+                    "no_speech_prob": 0.02, "avg_logprob": -0.18, "compression_ratio": 1.1
+                },
+                {
+                    "start": 2.0, "end": 4.0,
+                    "text": " Thank you for watching.",
+                    "no_speech_prob": 0.91, "avg_logprob": -1.35, "compression_ratio": 1.2
+                },
+                {
+                    "start": 4.0, "end": 6.0,
+                    "text": " yes yes yes yes yes yes",
+                    "no_speech_prob": 0.62, "avg_logprob": -0.95, "compression_ratio": 3.1
+                },
+                {
+                    "start": 6.0, "end": 8.0,
+                    "text": " Thank you. Thank you. Thank you. Thank you. Thank you.",
+                    "no_speech_prob": 0.58, "avg_logprob": -0.85, "compression_ratio": 1.9
+                },
+                {
+                    "start": 8.0, "end": 10.0,
+                    "text": " Subtitles by the Amara.org community",
+                    "no_speech_prob": 0.65, "avg_logprob": -0.88, "compression_ratio": 1.2
+                },
+                {
+                    "start": 10.0, "end": 12.0,
+                    "text": " Thank you.",
+                    "no_speech_prob": 0.05, "avg_logprob": -0.2, "compression_ratio": 1.0
+                }
+            ]
+        });
+        let t = whisper_transcript(&reply, true);
+        assert_eq!(t.segments.len(), 2);
+        assert_eq!(t.segments[0].text, " Actual speech.");
+        assert_eq!(t.segments[1].text, " Thank you.");
+        assert_eq!(t.text, "Actual speech. Thank you.");
+    }
+
+    #[test]
     fn mime_types_follow_extensions() {
         assert_eq!(mime_for(Path::new("a.M4A")), "audio/mp4");
         assert_eq!(mime_for(Path::new("a.unknown")), "application/octet-stream");
@@ -1347,6 +1816,7 @@ mod tests {
             language: None,
             diarize: false,
             speaker_count: None,
+            managed_retries: false,
         };
         let transcript = transcribe_file(&state, &provider, &path, &options)
             .await
@@ -1426,8 +1896,9 @@ mod tests {
             language: Some("en-US".into()),
             diarize: true,
             speaker_count: Some(2),
+            managed_retries: false,
         };
-        let transcript = eleven_style(&provider, &path, &options, Duration::from_secs(2))
+        let transcript = eleven_style(&provider, &path, &options, Duration::from_secs(2), None)
             .await
             .unwrap();
         let (key, body) = rx.await.unwrap();
@@ -1480,6 +1951,7 @@ mod tests {
             language: Some("en-US".into()),
             diarize: true,
             speaker_count: None,
+            managed_retries: false,
         };
         let t = parse_gemini_interaction(&value, &opts).unwrap();
         assert_eq!(t.text, "Speaker 1: Hello world.\nSpeaker 2: Bye.");
@@ -1538,6 +2010,7 @@ mod tests {
             language: None,
             diarize: false,
             speaker_count: None,
+            managed_retries: false,
         };
         let t = transcribe_file(&state, &provider, &path, &options)
             .await
@@ -1566,9 +2039,10 @@ mod tests {
         bad_cfg.ffmpeg = "/nonexistent-oah-ffmpeg".into();
         let bad_state = AppState::new(bad_cfg, crate::db::open_memory().await.unwrap());
         let work1 = Workdir::new(&bad_state).await.unwrap();
-        let err = upload_copy_with_limit(&bad_state, &ollama, &fixture, &work1, 25_000_000)
-            .await
-            .unwrap_err();
+        let err =
+            upload_copy_with_limit(&bad_state, &ollama, "", &fixture, &work1, Some(25_000_000))
+                .await
+                .unwrap_err();
         assert_eq!(err.code, "TRANSCRIPTION_FAILED");
 
         // 2. Converted WAV exceeding upload limit must return FILE_TOO_LARGE, never mp3.
@@ -1577,7 +2051,7 @@ mod tests {
             crate::db::open_memory().await.unwrap(),
         );
         let work2 = Workdir::new(&ok_state).await.unwrap();
-        let err2 = upload_copy_with_limit(&ok_state, &ollama, &fixture, &work2, 128)
+        let err2 = upload_copy_with_limit(&ok_state, &ollama, "", &fixture, &work2, Some(128))
             .await
             .unwrap_err();
         assert_eq!(err2.code, "FILE_TOO_LARGE");
@@ -1631,6 +2105,7 @@ mod tests {
             language: None,
             diarize: true,
             speaker_count: None,
+            managed_retries: false,
         };
 
         // 1. Even with a `diarize`-named model and `diarize: true`, Ollama must convert to WAV
@@ -1683,9 +2158,10 @@ mod tests {
         );
 
         // 3. Oversize converted WAV must return FILE_TOO_LARGE before sending any HTTP request.
-        let err_size = transcribe_file_with_limit(&ok_state, &ollama, &fixture, &opts, 128)
-            .await
-            .unwrap_err();
+        let err_size =
+            transcribe_file_with_limit(&ok_state, &ollama, &fixture, &opts, Some(128), None)
+                .await
+                .unwrap_err();
         assert_eq!(err_size.code, "FILE_TOO_LARGE");
         assert_eq!(
             requests.load(Ordering::SeqCst),
@@ -1771,6 +2247,7 @@ mod tests {
             language: None,
             diarize: false,
             speaker_count: None,
+            managed_retries: false,
         };
         assert!(
             transcribe_file(&state, &eleven, &clip, &opts)
@@ -1796,6 +2273,7 @@ mod tests {
             language: None,
             diarize: false,
             speaker_count: None,
+            managed_retries: false,
         };
         let out = transcribe_file(&state, &gemini, &clip, &gm_opts)
             .await
@@ -1805,5 +2283,830 @@ mod tests {
             captured_interaction.lock().unwrap().as_ref().unwrap()["store"],
             false
         );
+    }
+
+    #[tokio::test]
+    async fn gemini_files_api_uploads_large_audio_and_cleans_up_without_429_cascade() {
+        use axum::{
+            http::{HeaderMap, HeaderValue, StatusCode},
+            response::IntoResponse,
+            routing::delete,
+        };
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let interaction_calls = Arc::new(AtomicUsize::new(0));
+        let uploaded_uri_seen = Arc::new(Mutex::new(None::<String>));
+        let store_flag_seen = Arc::new(Mutex::new(None::<bool>));
+        let deleted_file = Arc::new(Mutex::new(None::<String>));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let session_url = format!("http://{addr}/upload/v1beta/files?upload_id=s1");
+
+        let start_upload = move |headers: HeaderMap, _body: axum::body::Bytes| {
+            let session_url = session_url.clone();
+            async move {
+                let cmd = headers
+                    .get("x-goog-upload-command")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                if cmd == "start" {
+                    let mut resp = (StatusCode::OK, "").into_response();
+                    resp.headers_mut().insert(
+                        "x-goog-upload-url",
+                        HeaderValue::from_str(&session_url).unwrap(),
+                    );
+                    resp
+                } else {
+                    axum::Json(json!({
+                        "file": {
+                            "name": "files/large-1",
+                            "uri": format!("http://{addr}/v1beta/files/large-1"),
+                            "mimeType": "audio/ogg",
+                            "state": "ACTIVE"
+                        }
+                    }))
+                    .into_response()
+                }
+            }
+        };
+
+        let calls_ref = Arc::clone(&interaction_calls);
+        let uri_ref = Arc::clone(&uploaded_uri_seen);
+        let store_ref = Arc::clone(&store_flag_seen);
+        let interactions = move |axum::Json(body): axum::Json<Value>| {
+            let calls_ref = Arc::clone(&calls_ref);
+            let uri_ref = Arc::clone(&uri_ref);
+            let store_ref = Arc::clone(&store_ref);
+            async move {
+                let n = calls_ref.fetch_add(1, Ordering::SeqCst);
+                *store_ref.lock().unwrap() = body["store"].as_bool();
+                if let Some(uri) = body["input"][0]["uri"].as_str() {
+                    *uri_ref.lock().unwrap() = Some(uri.to_owned());
+                }
+                if n == 0 {
+                    return axum::Json(json!({
+                        "steps": [{
+                            "content": [{
+                                "text": "Transcribed via Files API",
+                                "annotations": [{
+                                    "type": "word_info",
+                                    "text": "Transcribed",
+                                    "start_offset": "0.1s",
+                                    "end_offset": "0.8s",
+                                    "speaker": "1"
+                                }]
+                            }]
+                        }]
+                    }))
+                    .into_response();
+                }
+                let mut resp = (StatusCode::TOO_MANY_REQUESTS, "quota").into_response();
+                resp.headers_mut()
+                    .insert("retry-after", HeaderValue::from_static("45"));
+                resp
+            }
+        };
+
+        let del_ref = Arc::clone(&deleted_file);
+        let delete_handler = move |axum::extract::Path(id): axum::extract::Path<String>| {
+            let del_ref = Arc::clone(&del_ref);
+            async move {
+                *del_ref.lock().unwrap() = Some(format!("files/{id}"));
+                StatusCode::OK
+            }
+        };
+
+        let app = Router::new()
+            .route("/upload/v1beta/files", post(start_upload))
+            .route("/v1beta/interactions", post(interactions))
+            .route("/v1beta/files/{id}", delete(delete_handler))
+            .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(
+            crate::config::Config::for_tests(dir.path()),
+            crate::db::open_memory().await.unwrap(),
+        );
+        let large_ogg = dir.path().join("chunk.ogg");
+        tokio::fs::write(&large_ogg, vec![1u8; (4 * 1024 * 1024) + 128])
+            .await
+            .unwrap();
+        let provider = Provider {
+            id: "gem".into(),
+            name: "Google Gemini".into(),
+            base_url: format!("http://{addr}/v1beta"),
+            api_key: "test-key".into(),
+            model: Some("gemini-3.5-transcribe".into()),
+            allow_local_base: true,
+            ..Default::default()
+        };
+        let options = Options {
+            filename: "Lecture".into(),
+            model: "gemini-3.5-transcribe".into(),
+            language: Some("en".into()),
+            diarize: true,
+            speaker_count: None,
+            managed_retries: true,
+        };
+
+        let ok = transcribe_file(&state, &provider, &large_ogg, &options)
+            .await
+            .unwrap();
+        assert_eq!(ok.text, "Transcribed via Files API");
+        assert_eq!(*store_flag_seen.lock().unwrap(), Some(false));
+        assert_eq!(
+            uploaded_uri_seen.lock().unwrap().as_deref(),
+            Some(format!("http://{addr}/v1beta/files/large-1").as_str())
+        );
+        assert_eq!(
+            deleted_file.lock().unwrap().as_deref(),
+            Some("files/large-1")
+        );
+
+        // Second call hits 429: must return immediately with retry_after_ms=45000 and ZERO
+        // fallback model cascade (only 1 additional request, not 5-6).
+        let small_ogg = dir.path().join("small.ogg");
+        tokio::fs::write(&small_ogg, vec![2u8; 256]).await.unwrap();
+        let err = transcribe_file(&state, &provider, &small_ogg, &options)
+            .await
+            .unwrap_err();
+        assert_eq!(err.http_status, Some(429));
+        assert_eq!(err.retry_after_ms, Some(45_000));
+        assert_eq!(interaction_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn elevenlabs_managed_retries_does_not_amplify_429_internally() {
+        use axum::{
+            http::{HeaderValue, StatusCode},
+            response::IntoResponse,
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = Arc::clone(&calls);
+        let app = Router::new().route(
+            "/v1/speech-to-text",
+            post(move || {
+                let calls = Arc::clone(&calls_srv);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let mut resp = (StatusCode::TOO_MANY_REQUESTS, "slow down").into_response();
+                    resp.headers_mut()
+                        .insert("retry-after", HeaderValue::from_static("30"));
+                    resp
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let audio = dir.path().join("chunk.mp3");
+        tokio::fs::write(&audio, b"mp3-bytes").await.unwrap();
+        let provider = Provider {
+            id: "el".into(),
+            name: "ElevenLabs".into(),
+            base_url: format!("http://{addr}/v1"),
+            api_key: "key".into(),
+            ..Default::default()
+        };
+        let options = Options {
+            filename: "Chunk".into(),
+            model: "scribe_v2".into(),
+            language: None,
+            diarize: true,
+            speaker_count: None,
+            managed_retries: true,
+        };
+        let err = eleven_style(&provider, &audio, &options, Duration::from_secs(5), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.http_status, Some(429));
+        assert_eq!(err.retry_after_ms, Some(30_000));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn whisper_hallucination_filter_preserves_high_confidence_laughter_and_substantive_speech() {
+        let reply = json!({
+            "language": "zh",
+            "text": "ignored when filtered",
+            "segments": [
+                {
+                    "start": 0.0, "end": 3.0,
+                    "text": "哈哈哈哈哈，明天十点签约",
+                    "no_speech_prob": 0.03, "avg_logprob": -0.22, "compression_ratio": 2.9
+                },
+                {
+                    "start": 3.0, "end": 5.0,
+                    "text": "一二，一二，一二，一二，停",
+                    "no_speech_prob": 0.03, "avg_logprob": -0.20, "compression_ratio": 2.7
+                },
+                {
+                    "start": 5.0, "end": 6.5,
+                    "text": "一二，一二，一二，一二，停"
+                },
+                {
+                    "start": 6.5, "end": 8.0,
+                    "text": "We used Amara.org to caption the talk.",
+                    "no_speech_prob": 0.04, "avg_logprob": -0.19, "compression_ratio": 1.3
+                },
+                {
+                    "start": 8.0, "end": 9.5,
+                    "text": "哈哈哈哈哈",
+                    "no_speech_prob": 0.05, "avg_logprob": -0.25, "compression_ratio": 2.2
+                },
+                {
+                    "start": 9.5, "end": 11.0,
+                    "text": "1000, 1000, 1000, total 3000",
+                    "no_speech_prob": 0.04, "avg_logprob": -0.21, "compression_ratio": 2.85
+                },
+                // High-confidence and metric-less repeated short turns must all stay intact.
+                { "start": 11.0, "end": 11.5, "text": "好的", "no_speech_prob": 0.03, "avg_logprob": -0.20 },
+                { "start": 11.5, "end": 12.0, "text": "好的", "no_speech_prob": 0.03, "avg_logprob": -0.20 },
+                { "start": 12.0, "end": 12.5, "text": "好的", "no_speech_prob": 0.03, "avg_logprob": -0.20 },
+                { "start": 12.5, "end": 13.0, "text": "好的", "no_speech_prob": 0.03, "avg_logprob": -0.20 },
+                { "start": 13.0, "end": 13.5, "text": "好的", "no_speech_prob": 0.03, "avg_logprob": -0.20 },
+                { "start": 13.5, "end": 14.0, "text": "好的", "no_speech_prob": 0.03, "avg_logprob": -0.20 },
+                { "start": 14.0, "end": 14.5, "text": "确认" },
+                { "start": 14.5, "end": 15.0, "text": "确认" },
+                { "start": 15.0, "end": 15.5, "text": "确认" },
+                { "start": 15.5, "end": 16.0, "text": "确认" },
+                { "start": 16.0, "end": 16.5, "text": "确认" },
+                // Genuine low-confidence hallucinations and low-confidence repeat runs are dropped.
+                {
+                    "start": 16.5, "end": 18.0,
+                    "text": "啊啊啊啊啊啊啊啊啊啊",
+                    "no_speech_prob": 0.65, "avg_logprob": -0.92, "compression_ratio": 3.2
+                },
+                {
+                    "start": 18.0, "end": 19.5,
+                    "text": "哈哈哈哈哈",
+                    "no_speech_prob": 0.68, "avg_logprob": -0.95, "compression_ratio": 2.7
+                },
+                { "start": 19.5, "end": 20.0, "text": "嗯", "no_speech_prob": 0.62, "avg_logprob": -0.90 },
+                { "start": 20.0, "end": 20.5, "text": "嗯", "no_speech_prob": 0.62, "avg_logprob": -0.90 },
+                { "start": 20.5, "end": 21.0, "text": "嗯", "no_speech_prob": 0.62, "avg_logprob": -0.90 },
+                { "start": 21.0, "end": 21.5, "text": "嗯", "no_speech_prob": 0.62, "avg_logprob": -0.90 }
+            ]
+        });
+        let t = whisper_transcript(&reply, true);
+        let kept_texts: Vec<&str> = t.segments.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(
+            kept_texts,
+            vec![
+                "哈哈哈哈哈，明天十点签约",
+                "一二，一二，一二，一二，停",
+                "一二，一二，一二，一二，停",
+                "We used Amara.org to caption the talk.",
+                "哈哈哈哈哈",
+                "1000, 1000, 1000, total 3000",
+                "好的",
+                "好的",
+                "好的",
+                "好的",
+                "好的",
+                "好的",
+                "确认",
+                "确认",
+                "确认",
+                "确认",
+                "确认",
+                "嗯",
+                "嗯",
+                "嗯",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn gemini_files_cleans_up_on_inference_timeout_and_never_falls_back_on_poll_404() {
+        use axum::{
+            http::{HeaderMap, HeaderValue, StatusCode},
+            response::IntoResponse,
+            routing::{delete, get},
+        };
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let session_url = format!("http://{addr}/upload/v1beta/files?upload_id=s");
+        let upload_seq = Arc::new(AtomicUsize::new(0));
+        let interaction_calls = Arc::new(AtomicUsize::new(0));
+        let deleted = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let seq_srv = Arc::clone(&upload_seq);
+        let start_upload = move |headers: HeaderMap, _body: axum::body::Bytes| {
+            let session_url = session_url.clone();
+            let seq_srv = Arc::clone(&seq_srv);
+            async move {
+                let cmd = headers
+                    .get("x-goog-upload-command")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                if cmd == "start" {
+                    let mut resp = (StatusCode::OK, "").into_response();
+                    resp.headers_mut().insert(
+                        "x-goog-upload-url",
+                        HeaderValue::from_str(&session_url).unwrap(),
+                    );
+                    resp
+                } else {
+                    let n = seq_srv.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        axum::Json(json!({
+                            "file": {
+                                "name": "files/timeout-case",
+                                "uri": format!("http://{addr}/v1beta/files/timeout-case"),
+                                "mimeType": "audio/ogg",
+                                "state": "ACTIVE"
+                            }
+                        }))
+                        .into_response()
+                    } else {
+                        axum::Json(json!({
+                            "file": {
+                                "name": "files/poll-404-case",
+                                "uri": format!("http://{addr}/v1beta/files/poll-404-case"),
+                                "mimeType": "audio/ogg",
+                                "state": "PROCESSING"
+                            }
+                        }))
+                        .into_response()
+                    }
+                }
+            }
+        };
+
+        let ic_srv = Arc::clone(&interaction_calls);
+        let slow_interactions = move || {
+            let ic_srv = Arc::clone(&ic_srv);
+            async move {
+                ic_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                StatusCode::OK
+            }
+        };
+
+        let del_srv = Arc::clone(&deleted);
+        let delete_handler = move |axum::extract::Path(id): axum::extract::Path<String>| {
+            let del_srv = Arc::clone(&del_srv);
+            async move {
+                del_srv.lock().unwrap().push(format!("files/{id}"));
+                StatusCode::OK
+            }
+        };
+
+        let app = Router::new()
+            .route("/upload/v1beta/files", post(start_upload))
+            .route("/v1beta/interactions", post(slow_interactions))
+            .route(
+                "/v1beta/files/{id}",
+                get(|| async { StatusCode::NOT_FOUND }),
+            )
+            .route("/v1beta/files/{id}", delete(delete_handler))
+            .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(
+            crate::config::Config::for_tests(dir.path()),
+            crate::db::open_memory().await.unwrap(),
+        );
+        let large_ogg = dir.path().join("chunk.ogg");
+        tokio::fs::write(&large_ogg, vec![1u8; (4 * 1024 * 1024) + 64])
+            .await
+            .unwrap();
+        let provider = Provider {
+            id: "gem".into(),
+            name: "Google Gemini".into(),
+            base_url: format!("http://{addr}/v1beta"),
+            api_key: "test-key".into(),
+            model: Some("gemini-3.5-transcribe".into()),
+            allow_local_base: true,
+            ..Default::default()
+        };
+        let options = Options {
+            filename: "Lecture".into(),
+            model: "gemini-3.5-transcribe".into(),
+            language: None,
+            diarize: false,
+            speaker_count: None,
+            managed_retries: true,
+        };
+        let work = Workdir::new(&state).await.unwrap();
+
+        // Case 1: inference times out -> returns timeout error immediately and cleans up remote file.
+        let err1 = gemini_style(
+            &state,
+            &provider,
+            &large_ogg,
+            &options,
+            Duration::from_secs(1),
+            &work,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err1.code, "AI_PROVIDER_API_ERROR");
+        assert!(err1.message.contains("in time"), "got: {}", err1.message);
+        assert!(err1.retryable);
+        assert_eq!(
+            interaction_calls.load(Ordering::SeqCst),
+            1,
+            "Case 1 must upload and reach inference before timing out"
+        );
+
+        // Case 2: post-upload poll returns 404 -> fails directly, cleans up, NO inline fallback.
+        let before_interactions = interaction_calls.load(Ordering::SeqCst);
+        let err2 = gemini_style(
+            &state,
+            &provider,
+            &large_ogg,
+            &options,
+            Duration::from_secs(5),
+            &work,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err2.http_status, Some(404));
+        assert_eq!(
+            interaction_calls.load(Ordering::SeqCst),
+            before_interactions,
+            "post-upload polling 404 must never fall back to inline inference"
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let names = deleted.lock().unwrap().clone();
+            if names.iter().any(|n| n == "files/timeout-case")
+                && names.iter().any(|n| n == "files/poll-404-case")
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected both remote files cleaned up, saw {names:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_style_rejects_length_truncation_and_propagates_retry_429() {
+        use axum::{
+            http::{HeaderValue, StatusCode},
+            response::IntoResponse,
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = Arc::clone(&calls);
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move || {
+                let calls = Arc::clone(&calls_srv);
+                async move {
+                    match calls.fetch_add(1, Ordering::SeqCst) {
+                        0 => axum::Json(json!({
+                            "choices": [{
+                                "message": { "content": "Cut off mid senten" },
+                                "finish_reason": "length"
+                            }]
+                        }))
+                        .into_response(),
+                        1 => axum::Json(json!({
+                            "choices": [{
+                                "message": { "content": "" },
+                                "finish_reason": "length"
+                            }]
+                        }))
+                        .into_response(),
+                        _ => {
+                            let mut resp =
+                                (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
+                            resp.headers_mut()
+                                .insert("retry-after", HeaderValue::from_static("40"));
+                            resp
+                        }
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(
+            crate::config::Config::for_tests(dir.path()),
+            crate::db::open_memory().await.unwrap(),
+        );
+        let wav = dir.path().join("sample.wav");
+        tokio::fs::write(&wav, b"wav-bytes").await.unwrap();
+        let provider = Provider {
+            id: "or".into(),
+            name: "OpenRouter".into(),
+            base_url: format!("http://{addr}"),
+            api_key: "key".into(),
+            model: Some("google/gemini-2.5-flash".into()),
+            ..Default::default()
+        };
+        let options = Options {
+            filename: "Sample".into(),
+            model: "google/gemini-2.5-flash".into(),
+            language: None,
+            diarize: false,
+            speaker_count: None,
+            managed_retries: true,
+        };
+
+        let truncated = transcribe_file(&state, &provider, &wav, &options)
+            .await
+            .unwrap_err();
+        assert_eq!(truncated.code, "AI_TRUNCATED_RESPONSE");
+
+        let propagated = transcribe_file(&state, &provider, &wav, &options)
+            .await
+            .unwrap_err();
+        assert_eq!(propagated.http_status, Some(429));
+        assert_eq!(propagated.retry_after_ms, Some(40_000));
+    }
+
+    #[tokio::test]
+    async fn ollama_upload_copy_preserves_wav_and_rejects_oversized_without_ogg_conversion() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(
+            crate::config::Config::for_tests(dir.path()),
+            crate::db::open_memory().await.unwrap(),
+        );
+        let work = Workdir::new(&state).await.unwrap();
+        let wav = dir.path().join("clip.wav");
+        tokio::fs::write(&wav, vec![0u8; 1024]).await.unwrap();
+
+        let ollama = Provider {
+            id: "ol".into(),
+            name: "Ollama".into(),
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            api_key: String::new(),
+            ..Default::default()
+        };
+        let (chosen, mime) = upload_copy(&state, &ollama, "whisper", &wav, &work)
+            .await
+            .unwrap();
+        assert_eq!(chosen, wav);
+        assert_eq!(mime, "audio/wav");
+
+        // Oversized WAV for Ollama must error as FILE_TOO_LARGE rather than re-encoding to OGG.
+        let big_wav = dir.path().join("huge.wav");
+        let file = std::fs::File::create(&big_wav).unwrap();
+        file.set_len(51 * 1024 * 1024).unwrap();
+        let err = upload_copy(&state, &ollama, "whisper", &big_wav, &work)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "FILE_TOO_LARGE");
+    }
+
+    #[tokio::test]
+    async fn diarized_style_reuses_existing_mp3_without_reencoding() {
+        use tokio::sync::oneshot;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(
+            crate::config::Config::for_tests(dir.path()),
+            crate::db::open_memory().await.unwrap(),
+        );
+        // Generate a tiny real 48 kbps mono MP3 using ffmpeg.
+        let mp3_path = dir.path().join("chunk-48k.mp3");
+        let mut cmd = Command::new(&state.config.ffmpeg);
+        cmd.args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1",
+            "-ac",
+            "1",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "48k",
+            "-f",
+            "mp3",
+        ])
+        .arg(&mp3_path);
+        assert!(media::run(&mut cmd).await, "ffmpeg generated 48k mp3");
+        let orig_bytes = tokio::fs::read(&mp3_path).await.unwrap();
+
+        type BodyTx = std::sync::Arc<std::sync::Mutex<Option<oneshot::Sender<Vec<u8>>>>>;
+        let (tx, rx) = oneshot::channel::<Vec<u8>>();
+        let tx: BodyTx = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
+        let app = Router::new()
+            .route(
+                "/audio/transcriptions",
+                post(
+                    move |tx: axum::extract::State<BodyTx>, req: Request<Body>| async move {
+                        let body = to_bytes(req.into_body(), 4 * 1024 * 1024).await.unwrap();
+                        if let Some(sender) = tx.lock().unwrap().take() {
+                            let _ = sender.send(body.to_vec());
+                        }
+                        axum::Json(json!({
+                            "segments": [{
+                                "start": 0.0,
+                                "end": 1.0,
+                                "text": "Hello",
+                                "speaker": "A"
+                            }]
+                        }))
+                    },
+                ),
+            )
+            .with_state(tx);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let provider = Provider {
+            id: "oai".into(),
+            name: "OpenAI".into(),
+            base_url: format!("http://{addr}"),
+            api_key: "key".into(),
+            model: Some("gpt-4o-transcribe-diarize".into()),
+            ..Default::default()
+        };
+        let options = Options {
+            filename: "Chunk".into(),
+            model: "gpt-4o-transcribe-diarize".into(),
+            language: None,
+            diarize: true,
+            speaker_count: None,
+            managed_retries: true,
+        };
+        let t = transcribe_file(&state, &provider, &mp3_path, &options)
+            .await
+            .unwrap();
+        assert!(t.text.contains("Speaker 1"));
+
+        let uploaded_body = rx.await.unwrap();
+        // Original 48k MP3 bytes must appear verbatim in the multipart body (not re-encoded to 128k).
+        assert!(
+            uploaded_body
+                .windows(orig_bytes.len())
+                .any(|w| w == orig_bytes.as_slice()),
+            "diarized_style should reuse existing compliant MP3 without re-encoding"
+        );
+    }
+
+    #[tokio::test]
+    async fn gemini_send_gate_blocks_inference_after_upload_while_allowing_delete_cleanup() {
+        use axum::{
+            http::{HeaderMap, HeaderValue, StatusCode},
+            response::IntoResponse,
+            routing::delete,
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct AbortAfterFirstCall(AtomicUsize);
+        impl SendGate for AbortAfterFirstCall {
+            fn before_send(&self) -> BoxFuture<'_, GateDecision> {
+                let n = self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    if n == 0 {
+                        GateDecision::Proceed
+                    } else {
+                        GateDecision::Aborted
+                    }
+                })
+            }
+        }
+
+        let interaction_calls = Arc::new(AtomicUsize::new(0));
+        let delete_calls = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let session_url = format!("http://{addr}/upload/v1beta/files?upload_id=g");
+
+        let upload_handler = move |headers: HeaderMap, _body: axum::body::Bytes| {
+            let session_url = session_url.clone();
+            async move {
+                let cmd = headers
+                    .get("x-goog-upload-command")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                if cmd == "start" {
+                    let mut resp = (StatusCode::OK, "").into_response();
+                    resp.headers_mut().insert(
+                        "x-goog-upload-url",
+                        HeaderValue::from_str(&session_url).unwrap(),
+                    );
+                    resp
+                } else {
+                    axum::Json(json!({
+                        "file": {
+                            "name": "files/gated-1",
+                            "uri": format!("http://{addr}/v1beta/files/gated-1"),
+                            "mimeType": "audio/ogg",
+                            "state": "ACTIVE"
+                        }
+                    }))
+                    .into_response()
+                }
+            }
+        };
+
+        let ic_srv = Arc::clone(&interaction_calls);
+        let del_srv = Arc::clone(&delete_calls);
+        let app = Router::new()
+            .route("/upload/v1beta/files", post(upload_handler))
+            .route(
+                "/v1beta/interactions",
+                post(move || {
+                    let ic = Arc::clone(&ic_srv);
+                    async move {
+                        ic.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::OK
+                    }
+                }),
+            )
+            .route(
+                "/v1beta/files/{id}",
+                delete(move || {
+                    let del = Arc::clone(&del_srv);
+                    async move {
+                        del.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::OK
+                    }
+                }),
+            )
+            .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(
+            crate::config::Config::for_tests(dir.path()),
+            crate::db::open_memory().await.unwrap(),
+        );
+        let large_ogg = dir.path().join("chunk.ogg");
+        tokio::fs::write(&large_ogg, vec![1u8; (4 * 1024 * 1024) + 64])
+            .await
+            .unwrap();
+        let provider = Provider {
+            id: "gem".into(),
+            name: "Google Gemini".into(),
+            base_url: format!("http://{addr}/v1beta"),
+            api_key: "test-key".into(),
+            model: Some("gemini-3.5-transcribe".into()),
+            allow_local_base: true,
+            ..Default::default()
+        };
+        let options = Options {
+            filename: "Chunk".into(),
+            model: "gemini-3.5-transcribe".into(),
+            language: None,
+            diarize: false,
+            speaker_count: None,
+            managed_retries: true,
+        };
+        let gate = AbortAfterFirstCall(AtomicUsize::new(0));
+        let err = transcribe_file_with_gate(&state, &provider, &large_ogg, &options, Some(&gate))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, PREFLIGHT_ABORTED);
+        assert_eq!(
+            interaction_calls.load(Ordering::SeqCst),
+            0,
+            "inference request must be blocked by SendGate after Files API upload"
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while delete_calls.load(Ordering::SeqCst) < 1 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "remote DELETE cleanup must not be blocked by SendGate"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }

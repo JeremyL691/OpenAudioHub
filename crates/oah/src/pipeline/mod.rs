@@ -4,6 +4,7 @@
 
 mod merge;
 mod plan;
+pub(crate) mod rate_control;
 mod run;
 mod vad;
 
@@ -300,11 +301,6 @@ async fn change(
             .bind(&job.id)
             .execute(&mut *tx)
             .await?;
-        // The retried run resolves the current default provider, not the stored one.
-        sqlx::query("UPDATE jobs SET payload = json_remove(payload, '$.providerId') WHERE id = ?")
-            .bind(&job.id)
-            .execute(&mut *tx)
-            .await?;
         tx.commit().await?;
         state.wakeup.notify();
         return Ok((
@@ -443,6 +439,41 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!((job_state.as_str(), attempts), ("queued", 0));
+    }
+
+    #[tokio::test]
+    async fn a_manual_retry_preserves_provider_id_and_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(dir.path()).await;
+        seed_user_recording(&state).await;
+        let payload = serde_json::json!({
+            "providerId": "prov-orig",
+            "model": "whisper-large-v3",
+            "language": "en"
+        });
+        sqlx::query(
+            "INSERT INTO jobs (id, kind, user_id, recording_id, state, payload, attempts, run_after, created_at, updated_at)
+             VALUES ('j', 'pipeline', 'u', 'r', 'failed', ?, 3, 0, 0, 0)",
+        )
+        .bind(payload.to_string())
+        .execute(&state.db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO pipeline_runs (job_id, phase, updated_at) VALUES ('j', 'failed', 0)",
+        )
+        .execute(&state.db)
+        .await
+        .unwrap();
+        let response = change(&state, "u", "r", "retry").await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let stored_payload: String = sqlx::query_scalar("SELECT payload FROM jobs WHERE id = 'j'")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        let parsed: Value = serde_json::from_str(&stored_payload).unwrap();
+        assert_eq!(parsed["providerId"], "prov-orig");
+        assert_eq!(parsed["model"], "whisper-large-v3");
     }
 
     #[tokio::test]

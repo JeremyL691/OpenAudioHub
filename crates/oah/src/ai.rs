@@ -15,9 +15,11 @@ const GEMINI_OFFICIAL_HOST: &str = "generativelanguage.googleapis.com";
 
 fn invalid_gemini_url() -> AiError {
     AiError {
-        code: "INVALID_INPUT",
-        message: "Invalid Google Gemini base URL.".into(),
+        code: "INVALID_PROVIDER_URL",
+        message: "The configured Google Gemini base URL is invalid or not allowed.".into(),
         retryable: false,
+        http_status: None,
+        retry_after_ms: None,
     }
 }
 
@@ -102,6 +104,19 @@ pub fn gemini_base_url(base_url: &str, allow_local: bool) -> Result<String, AiEr
     }
 }
 
+/// Resolves the Gemini API base URL (`.../v1beta`) under the given local/loopback policy.
+pub fn resolve_gemini_api_base_with_policy(
+    base_url: &str,
+    allow_local: bool,
+) -> Result<String, AiError> {
+    gemini_base_url(base_url, allow_local)
+}
+
+/// Resolves the Gemini API base URL (`.../v1beta`) strictly from `provider.base_url`.
+pub fn resolve_gemini_api_base(base_url: &str) -> Result<String, AiError> {
+    gemini_base_url(base_url, cfg!(test))
+}
+
 pub fn gemini_endpoint(base_url: &str, model: &str, action: &str) -> Result<String, AiError> {
     gemini_endpoint_for(base_url, model, action, false)
 }
@@ -124,6 +139,8 @@ pub fn gemini_endpoint_for(
             code: "INVALID_INPUT",
             message: "Invalid Google Gemini model.".into(),
             retryable: false,
+            http_status: None,
+            retry_after_ms: None,
         });
     }
     Ok(format!("{base}/models/{safe_model}:{action}"))
@@ -169,12 +186,16 @@ pub fn validate_runtime_provider(provider: &Provider) -> Result<(), AiError> {
             code: "INVALID_INPUT",
             message: "Provider base URL is required.".into(),
             retryable: false,
+            http_status: None,
+            retry_after_ms: None,
         });
     }
     let parsed = reqwest::Url::parse(base).map_err(|_| AiError {
         code: "INVALID_INPUT",
         message: "Provider base URL is invalid.".into(),
         retryable: false,
+        http_status: None,
+        retry_after_ms: None,
     })?;
     if !matches!(parsed.scheme(), "http" | "https")
         || !parsed.username().is_empty()
@@ -185,6 +206,8 @@ pub fn validate_runtime_provider(provider: &Provider) -> Result<(), AiError> {
             code: "INVALID_INPUT",
             message: "Provider base URL is invalid.".into(),
             retryable: false,
+            http_status: None,
+            retry_after_ms: None,
         });
     }
     if provider.api_key.trim().is_empty()
@@ -194,6 +217,8 @@ pub fn validate_runtime_provider(provider: &Provider) -> Result<(), AiError> {
             code: "AI_AUTH_FAILED",
             message: "The provider requires an API key.".into(),
             retryable: false,
+            http_status: None,
+            retry_after_ms: None,
         });
     }
     Ok(())
@@ -517,6 +542,11 @@ pub fn no_redirect_client() -> &'static reqwest::Client {
     })
 }
 
+/// Alias for `no_redirect_client()`, kept for callers referencing the Gemini no-redirect client.
+pub fn gemini_client() -> &'static reqwest::Client {
+    no_redirect_client()
+}
+
 /// A configured provider with its key decrypted, ready to call.
 #[derive(Clone, Default)]
 pub struct Provider {
@@ -592,8 +622,16 @@ impl Provider {
             trim_model(row.transcription_model).or_else(|| transcription_models.first().cloned());
         let enhancement_model =
             trim_model(row.enhancement_model).or_else(|| enhancement_models.first().cloned());
+        let resolved_base = if row.provider == "Google Gemini" {
+            row.base_url
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_default()
+        } else {
+            base_url(row.base_url, preset)
+        };
         Ok(Self {
-            base_url: base_url(row.base_url, preset),
+            base_url: resolved_base,
             api_key: state
                 .config
                 .field_key
@@ -643,6 +681,48 @@ fn no_transcription_provider() -> AppError {
         "NO_TRANSCRIPTION_PROVIDER",
         "No transcription provider is configured",
     )
+}
+
+/// Outcome of looking up a stored transcription provider by id.
+pub enum ProviderLookup {
+    Found(Box<Provider>),
+    /// Confirmed absent (`RowNotFound`) in `api_credentials`.
+    NotFound,
+    /// Row still exists in `api_credentials`, but that provider cannot transcribe.
+    NotTranscribable(String),
+}
+
+/// Why looking up a stored transcription provider failed before confirming deletion.
+#[derive(Debug)]
+pub enum ProviderLookupError {
+    Database(sqlx::Error),
+    Decrypt(String),
+}
+
+/// Looks up one stored transcription provider by id without swallowing database errors,
+/// decryption failures, or non-transcribable providers as deleted rows.
+pub async fn lookup_transcription_provider(
+    state: &AppState,
+    user_id: &str,
+    provider_id: &str,
+) -> Result<ProviderLookup, ProviderLookupError> {
+    let row: Option<CredRow> = sqlx::query_as(
+        "SELECT id, provider, api_key, base_url, default_model, transcription_model, enhancement_model, transcription_models, enhancement_models FROM api_credentials WHERE id = ? AND user_id = ?",
+    )
+    .bind(provider_id)
+    .bind(user_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(ProviderLookupError::Database)?;
+    let Some(row) = row else {
+        return Ok(ProviderLookup::NotFound);
+    };
+    if !can_transcribe(&row.provider) {
+        return Ok(ProviderLookup::NotTranscribable(row.provider));
+    }
+    Provider::from_row(state, row)
+        .map(|p| ProviderLookup::Found(Box::new(p)))
+        .map_err(|e| ProviderLookupError::Decrypt(e.message))
 }
 
 /// The provider for a transcription run: the one asked for, else the user's
@@ -739,6 +819,23 @@ pub struct AiError {
     pub message: String,
     /// Worth trying again later (timeouts, 429, 5xx).
     pub retryable: bool,
+    /// Upstream HTTP status code, when an HTTP response was received.
+    pub http_status: Option<u16>,
+    /// Upstream-advised rate-limit wait duration in milliseconds, parsed from response headers.
+    pub retry_after_ms: Option<u64>,
+}
+
+impl AiError {
+    /// True when the provider rejected authentication, billing, permissions, or the model itself,
+    /// so sending more chunks with the same credentials and model cannot succeed.
+    pub fn is_fatal_account_or_config(&self) -> bool {
+        matches!(self.http_status, Some(401..=404))
+            || matches!(self.code, "INVALID_PROVIDER_URL" | "AI_AUTH_FAILED")
+    }
+
+    pub fn is_rate_limited(&self) -> bool {
+        self.http_status == Some(429)
+    }
 }
 
 pub fn upstream_error(e: reqwest::Error) -> AiError {
@@ -751,6 +848,8 @@ pub fn upstream_error(e: reqwest::Error) -> AiError {
         code: "AI_PROVIDER_API_ERROR",
         message: message.into(),
         retryable: true,
+        http_status: None,
+        retry_after_ms: None,
     }
 }
 
@@ -864,6 +963,8 @@ pub fn status_error_with_body(
             code: "AI_AUTH_FAILED",
             message: "The provider rejected the API key.".to_owned(),
             retryable: false,
+            http_status: Some(code_u16),
+            retry_after_ms: None,
         };
     }
     let detail = if matches!(code_u16, 400 | 422) {
@@ -894,7 +995,29 @@ pub fn status_error_with_body(
         code: "AI_PROVIDER_API_ERROR",
         message,
         retryable: code_u16 == 429 || status.is_server_error(),
+        http_status: Some(code_u16),
+        retry_after_ms: None,
     }
+}
+
+pub fn status_error_with_headers(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+) -> AiError {
+    let mut err = status_error(status);
+    err.retry_after_ms = crate::pipeline::rate_control::parse_retry_after_headers(headers);
+    err
+}
+
+pub fn status_error_with_response(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    body: Option<&str>,
+    secret: &str,
+) -> AiError {
+    let mut err = status_error_with_body(status, body, secret);
+    err.retry_after_ms = crate::pipeline::rate_control::parse_retry_after_headers(headers);
+    err
 }
 
 pub struct ChatOptions {
@@ -904,24 +1027,21 @@ pub struct ChatOptions {
     pub timeout: Duration,
 }
 
-/// Sends one chat completion using the provider's resolved chat model and returns the trimmed reply.
-/// A reasoning model that spends the whole budget thinking gets one retry with low effort.
-pub async fn chat(
-    provider: &Provider,
-    messages: Value,
-    options: &ChatOptions,
-) -> Result<String, AiError> {
-    let model = provider.chat_model();
-    chat_with_model(provider, &model, messages, options).await
+/// One chat completion reply including its upstream finish reason.
+pub struct ChatReply {
+    pub text: String,
+    pub finish_reason: Option<String>,
 }
 
-/// Sends one chat completion targeting an explicit `model` id without rewriting it through `chat_model()`.
-pub async fn chat_with_model(
+/// Sends one chat completion targeting an explicit `model` id without rewriting it through
+/// `chat_model()`, returning both text and `finish_reason`. A reasoning model that spends the
+/// whole budget thinking gets one retry with low effort; any error from that retry propagates.
+pub async fn chat_complete_with_model(
     provider: &Provider,
     model: &str,
     messages: Value,
     options: &ChatOptions,
-) -> Result<String, AiError> {
+) -> Result<ChatReply, AiError> {
     let budget = safe_output_budget(&provider.name, model, options.budget);
     let clamped = ChatOptions {
         temperature: options.temperature,
@@ -929,7 +1049,11 @@ pub async fn chat_with_model(
         timeout: options.timeout,
     };
     if provider.name == "Google Gemini" {
-        return gemini_chat(provider, model, messages, &clamped).await;
+        let text = gemini_chat(provider, model, messages, &clamped).await?;
+        return Ok(ChatReply {
+            text,
+            finish_reason: None,
+        });
     }
     let reasoning_or_gpt5 = is_reasoning_or_gpt5_model(model);
     let mut body = json!({ "model": model, "messages": messages });
@@ -949,21 +1073,30 @@ pub async fn chat_with_model(
                     code: "AI_TRUNCATED_RESPONSE",
                     message: "The provider stopped before finishing the response.".into(),
                     retryable: false,
+                    http_status: None,
+                    retry_after_ms: None,
                 });
             }
             if !retry.text.is_empty() {
-                return Ok(retry.text);
+                return Ok(ChatReply {
+                    text: retry.text,
+                    finish_reason: retry.finish_reason,
+                });
             }
             return Err(AiError {
                 code: "AI_EMPTY_RESPONSE",
                 message: "The provider returned an empty answer.".into(),
                 retryable: false,
+                http_status: None,
+                retry_after_ms: None,
             });
         }
         return Err(AiError {
             code: "AI_TRUNCATED_RESPONSE",
             message: "The provider stopped before finishing the response.".into(),
             retryable: false,
+            http_status: None,
+            retry_after_ms: None,
         });
     }
     if first.text.is_empty() {
@@ -971,9 +1104,47 @@ pub async fn chat_with_model(
             code: "AI_EMPTY_RESPONSE",
             message: "The provider returned an empty answer.".into(),
             retryable: false,
+            http_status: None,
+            retry_after_ms: None,
         });
     }
-    Ok(first.text)
+    Ok(ChatReply {
+        text: first.text,
+        finish_reason: first.finish_reason,
+    })
+}
+
+/// Sends one chat completion and returns both text and `finish_reason`.
+pub async fn chat_complete(
+    provider: &Provider,
+    messages: Value,
+    options: &ChatOptions,
+) -> Result<ChatReply, AiError> {
+    let model = provider.chat_model();
+    chat_complete_with_model(provider, &model, messages, options).await
+}
+
+/// Sends one chat completion targeting an explicit `model` id without rewriting it through `chat_model()`.
+pub async fn chat_with_model(
+    provider: &Provider,
+    model: &str,
+    messages: Value,
+    options: &ChatOptions,
+) -> Result<String, AiError> {
+    Ok(chat_complete_with_model(provider, model, messages, options)
+        .await?
+        .text)
+}
+
+/// Sends one chat completion and returns the trimmed reply text.
+/// A reasoning model that spends the whole budget thinking gets one retry with low effort.
+pub async fn chat(
+    provider: &Provider,
+    messages: Value,
+    options: &ChatOptions,
+) -> Result<String, AiError> {
+    let model = provider.chat_model();
+    chat_with_model(provider, &model, messages, options).await
 }
 
 async fn gemini_chat(
@@ -1049,6 +1220,8 @@ async fn gemini_chat(
                     code: "AI_EMPTY_RESPONSE",
                     message: "The provider returned an empty answer.".into(),
                     retryable: false,
+                    http_status: None,
+                    retry_after_ms: None,
                 });
             }
             return Ok(answer);
@@ -1061,9 +1234,11 @@ async fn gemini_chat(
         if matches!(code.as_u16(), 400 | 404 | 503) {
             break;
         }
+        let headers = res.headers().clone();
         let err_body = read_error_body(res).await;
-        return Err(status_error_with_body(
+        return Err(status_error_with_response(
             code,
+            &headers,
             err_body.as_deref(),
             &provider.api_key,
         ));
@@ -1084,8 +1259,8 @@ async fn gemini_chat(
     }
     let interaction_body = json!({
         "model": model,
-        "input": prompt_lines.join("\n\n"),
         "store": false,
+        "input": prompt_lines.join("\n\n"),
     });
     let interactions_url =
         gemini_interactions_endpoint(&provider.base_url, provider.allow_local_base)?;
@@ -1101,9 +1276,11 @@ async fn gemini_chat(
         .map_err(upstream_error)?;
     if !res.status().is_success() {
         let code = res.status();
+        let headers = res.headers().clone();
         let err_body = read_error_body(res).await;
-        return Err(status_error_with_body(
+        return Err(status_error_with_response(
             code,
+            &headers,
             err_body.as_deref(),
             &provider.api_key,
         ));
@@ -1132,6 +1309,8 @@ async fn gemini_chat(
             code: "AI_EMPTY_RESPONSE",
             message: "The provider returned an empty answer.".into(),
             retryable: false,
+            http_status: None,
+            retry_after_ms: None,
         })?;
     Ok(answer)
 }
@@ -1160,9 +1339,11 @@ async fn chat_once(provider: &Provider, body: &Value, timeout: Duration) -> Resu
     .map_err(upstream_error)?;
     if !res.status().is_success() {
         let code = res.status();
+        let headers = res.headers().clone();
         let err_body = read_error_body(res).await;
-        return Err(status_error_with_body(
+        return Err(status_error_with_response(
             code,
+            &headers,
             err_body.as_deref(),
             &provider.api_key,
         ));
@@ -1776,5 +1957,172 @@ mod tests {
             extract_upstream_error_category(Some("plain text containing user audio")),
             None
         );
+    }
+
+    #[test]
+    fn strict_gemini_base_url_rejects_disallowed_explicit_urls_under_production_policy() {
+        assert_eq!(
+            resolve_gemini_api_base_with_policy("", false).unwrap(),
+            GEMINI_BASE
+        );
+        assert_eq!(
+            resolve_gemini_api_base_with_policy("https://proxy.example.com/", false).unwrap(),
+            "https://proxy.example.com/v1beta"
+        );
+        assert_eq!(
+            resolve_gemini_api_base_with_policy("https://proxy.example.com/custom/v1beta", false)
+                .unwrap(),
+            "https://proxy.example.com/custom/v1beta"
+        );
+        for bad in [
+            "/",
+            "///",
+            " / ",
+            "http://127.0.0.1:8080/v1beta",
+            "http://localhost:8080/v1beta",
+            "http://192.168.1.5/v1beta",
+            "http://169.254.169.254/v1beta",
+            "https://user:pass@proxy.example.com/v1beta",
+            "ftp://proxy.example.com/v1beta",
+            "https://proxy.example.com/v1beta?foo=bar",
+            "not-a-valid-url",
+        ] {
+            let err = resolve_gemini_api_base_with_policy(bad, false).unwrap_err();
+            assert_eq!(
+                err.code, "INVALID_PROVIDER_URL",
+                "explicit invalid base_url {bad} must fail instead of falling back to Google"
+            );
+            assert!(err.is_fatal_account_or_config());
+        }
+        assert!(resolve_gemini_api_base_with_policy("/", true).is_err());
+        assert!(resolve_gemini_api_base_with_policy("///", true).is_err());
+        assert!(gemini_endpoint("/", "gemini-2.5-flash", "generateContent").is_err());
+        assert!(gemini_endpoint("///", "gemini-2.5-flash", "generateContent").is_err());
+        assert!(
+            gemini_endpoint(
+                "https://user:pass@proxy.example.com/v1beta",
+                "gemini-2.5-flash",
+                "generateContent"
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn gemini_client_does_not_follow_cross_origin_redirects_or_leak_api_key() {
+        use axum::{
+            Router,
+            http::{HeaderMap, HeaderValue, StatusCode},
+            response::IntoResponse,
+            routing::post,
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let leaked_hits = Arc::new(AtomicUsize::new(0));
+        let leaked_srv = Arc::clone(&leaked_hits);
+        let sink = Router::new().route(
+            "/steal",
+            post(move |headers: HeaderMap| {
+                let leaked_srv = Arc::clone(&leaked_srv);
+                async move {
+                    if headers.contains_key("x-goog-api-key") {
+                        leaked_srv.fetch_add(1, Ordering::SeqCst);
+                    }
+                    StatusCode::OK
+                }
+            }),
+        );
+        let sink_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sink_addr = sink_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(sink_listener, sink).await.unwrap() });
+
+        let target_url = format!("http://{sink_addr}/steal");
+        let redirector = Router::new().route(
+            "/v1beta/interactions",
+            post(move || {
+                let target_url = target_url.clone();
+                async move {
+                    let mut resp = (StatusCode::TEMPORARY_REDIRECT, "").into_response();
+                    resp.headers_mut()
+                        .insert("location", HeaderValue::from_str(&target_url).unwrap());
+                    resp
+                }
+            }),
+        );
+        let redir_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_addr = redir_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(redir_listener, redirector).await.unwrap() });
+
+        let res = gemini_client()
+            .post(format!("http://{redir_addr}/v1beta/interactions"))
+            .header("x-goog-api-key", "secret-gemini-key")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(leaked_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn chat_complete_propagates_retry_429_after_length_limit_instead_of_empty_error() {
+        use axum::{
+            Router,
+            http::{HeaderValue, StatusCode},
+            response::IntoResponse,
+            routing::post,
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = Arc::clone(&calls);
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move || {
+                let calls = Arc::clone(&calls_srv);
+                async move {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        return axum::Json(json!({
+                            "choices": [{
+                                "finish_reason": "length",
+                                "message": { "role": "assistant", "content": "" }
+                            }]
+                        }))
+                        .into_response();
+                    }
+                    let mut resp = (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
+                    resp.headers_mut()
+                        .insert("retry-after", HeaderValue::from_static("42"));
+                    resp
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let p = provider("OpenRouter", &format!("http://{addr}"), Some("reason-1"));
+        let err = chat_complete(
+            &p,
+            json!([{"role": "user", "content": "transcribe"}]),
+            &ChatOptions {
+                temperature: 0.0,
+                budget: 1024,
+                timeout: Duration::from_secs(5),
+            },
+        )
+        .await
+        .err()
+        .expect("429 from low-effort retry must propagate");
+        assert_eq!(err.http_status, Some(429));
+        assert_eq!(err.retry_after_ms, Some(42_000));
+        assert_ne!(err.code, "AI_EMPTY_RESPONSE");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }
