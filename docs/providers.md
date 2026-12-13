@@ -101,7 +101,7 @@ See `../spec/recording-chat.md` for the requests, the bounds one question works 
 
 ## Long recordings
 
-By default, OpenAudioHub splits each recording into parts at pauses. The split is done on the server, by the audio pipeline. Each part is about 2 minutes long, and no part is longer than about 170 seconds. Each part goes to the provider separately, and the parts are joined into one transcript. The parts are processed one after another, so a long recording takes a while.
+By default, the server cuts recordings near pauses. It groups nearby short speech runs without removing the silence between them. The target is about two minutes, within the provider upload budget and at most 170 seconds. When a cut falls in speech, the parts can overlap briefly; repeated boundary words are removed where they match. Up to three parts are sent at once, subject to the shared upstream budget, then joined in recording order.
 
 Recordings longer than 24 hours cannot be transcribed.
 

@@ -306,8 +306,9 @@ timestamp maps directly to the recording.
 - Spans separated by 1.5 s or less form one run. A longer gap starts a new run.
 - A run starts at its first span's start. It ends at its last span's end plus the 50 ms
   guard, but never after the start of the next run or the end of the recording.
-- Audio outside all runs is not part of any chunk. Silence longer than 1.5 s is removed
-  from the audio sent to the provider.
+- Adjacent chunks may be joined across gaps of up to eight seconds when the combined
+  duration fits the target and upload budget. The original samples between joined chunks
+  stay in the audio, so timestamps still map directly to the recording.
 
 ### 9.2 Cutting a run
 
@@ -327,8 +328,9 @@ starts.
 5. Fallback: if there is no probability data, the cut is at `upper`. If a cut would not
    be after the cursor, the cut is the earlier of the run end and cursor + 170 s.
 
-Chunks are adjacent, with no overlap and no minimum length. The last chunk of a run can
-be short.
+A cut without a pause that falls in speech may retain up to 0.5 s of overlap. Chunks
+stay below the adapter's upload budget and are never longer than 170 s. There is no
+minimum chunk length.
 
 ### 9.3 Identity
 
@@ -340,8 +342,9 @@ be short.
 ### 9.4 Plan storage
 
 - The plan is written once per job, when the job has no chunk rows yet.
-- Later runs keep the stored rows and their positions. The plan is never recalculated for
-  a job.
+- Later runs reuse the plan and completed results only when provider, endpoint, model,
+  language, speaker settings and the slicing policy match the saved request fingerprint.
+  Otherwise the chunk plan and results are rebuilt from the saved decoded audio and VAD.
 - A recording with no speech has no chunks. The job then completes with an empty transcript.
 
 ---
@@ -350,7 +353,7 @@ be short.
 
 ### 10.1 Send
 
-For each chunk that is not completed, in index order, with two chunks at a time:
+For each chunk that is not completed, in index order, with up to three chunks at a time:
 
 1. Read the chunk's samples and build a 16 kHz mono 16-bit WAV with a 44-byte header.
 2. If the chunk is longer than 170 s, it is recorded as failed with `LimitError`, message
@@ -443,26 +446,27 @@ Segments with blank text are dropped first.
   chunk's real end. The end must be after the start in whole milliseconds.
 - Rounding is round-half-to-even.
 
-If any chunk is invalid, the whole job is `needs_alignment`: the text is saved, the
-timeline is not, and no timeline is estimated. A chunk that has text but no segments
-(for example Gemini or chat output) therefore always gives `needs_alignment`.
+If a chunk is invalid, the job is `needs_alignment`. If some chunks have usable times,
+the timeline is marked `partial` and each untimed chunk's text gets a `missing` row
+with its original audio bounds, not estimated speech timestamps. If no chunk has
+usable times, only the plain transcript is saved.
 
 ### 11.3 Timeline
 
-When all chunks are valid:
+When any usable times are available:
 
-- Items from all chunks are sorted by start, then end.
+- Items from all chunks are sorted by start, then end. Exact repeated segment text at
+  intersecting times across overlapping chunks is removed. Matching word sequences
+  at overlapped plain-text boundaries can also be removed.
 - Each item has `start_ms`, `end_ms`, `text`, `timestamp_source` (`native`, or
   `normalized` when that item's end was corrected), `chunk_index`, and optionally
   `speaker_id` and `timestamp_correction`.
 - `timestamp_correction` is `{ reason: "chunk_end_guard", original_end_ms, normalized_end_ms,
   chunk_index }`.
-- The result's `timestamp_source` is `normalized` if any item was corrected, `native`
-  otherwise, and null when there are no items.
-- Speaker labels are chunk-local. `Speaker 1` in one chunk and `Speaker 1` in another are
-  not matched to each other.
-
-Chunks never overlap, so no text is removed or merged.
+- The result's `timestamp_source` is `partial` if it contains missing rows,
+  `normalized` if any item was corrected, `native` otherwise, and null when there are no items.
+- Items with a speaker also have `speaker_scope: "chunk"`. `Speaker 1` in one chunk
+  and `Speaker 1` in another are not matched to each other.
 
 ---
 
@@ -490,7 +494,8 @@ agree (section 13.1).
 
 A terminal failure stops the job at once. The job becomes `failed` with the error code and
 message below, the phase `failed`, and the `transcription.failed` event is emitted. The work
-folder is kept, so a retry can reuse it.
+folder is kept for seven days by default, so a retry can reuse it. The server prunes
+older failed work folders hourly; saved chunk responses remain in the database.
 
 | Code | Message | Cause |
 |------|---------|-------|
@@ -541,7 +546,7 @@ the status is `queued`, `running` or `paused_disk`.
 - The job becomes `queued` with progress 0, its error fields are cleared, and its claim
   counter is reset to 0 (section 5).
 - Chunks that are not completed go back to `queued` with 0 attempts. Completed chunks are
-  kept and are not sent again.
+  reused only if the resolved request fingerprint matches; otherwise all chunks are replanned and sent.
 - The stored provider is cleared (section 3.4).
 - Decoded audio, speech probabilities and the chunk plan are reused when they exist.
 

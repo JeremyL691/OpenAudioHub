@@ -61,8 +61,9 @@ S3 settings are used only when a recording is stored in S3. If the bucket settin
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `AUDIO_PIPELINE_ENABLED` | `true` | `true` splits each recording into parts at pauses, and transcribes the parts one by one. `false` sends the whole file to the provider in one request. |
-| `WHISPER_MAX_BYTES` | `25165824` (24 MiB) | The largest file sent to a provider without re-encoding. Allowed range is 1 to 26214400 (25 MiB). A wrong value uses the default. |
+| `AUDIO_PIPELINE_ENABLED` | `true` | `true` splits recordings at pauses and transcribes up to three parts in parallel. `false` uses the whole-file adapter. |
+| `AUDIO_PIPELINE_FAILED_RETENTION_DAYS` | `7` | How many days to keep failed jobs' local work files for faster retries (1–365). Stored job status and completed chunk results are not deleted. |
+| `WHISPER_MAX_BYTES` | `25165824` (24 MiB) | Upload budget for the Whisper-style adapter, after any re-encoding. Allowed range is 1 to 26214400 (25 MiB). A wrong value uses the default. |
 | `WHISPER_COMPRESS_BITRATE_KBPS` | `12` | The first bitrate, in kbps, used when a file is too large. The bitrate is halved until the file fits. A wrong value uses the default. |
 | `WHISPER_REQUEST_TIMEOUT_MS` | `3600000` (1 hour) | How long one provider request may take, in milliseconds. A wrong value uses the default. |
 | `OPENCODE_GO_SESSION_ID` | `openaudiohub` | Sent as the `x-opencode-session` header to OpenCode Go. Set it only if OpenCode asks for a specific session ID. |

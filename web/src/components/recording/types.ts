@@ -6,6 +6,9 @@ export interface TimelineSegment {
     end_ms: number;
     text: string;
     speaker_id?: string | null;
+    speaker_scope?: "chunk";
+    chunk_index?: number;
+    timestamp_source?: string;
 }
 
 /** A transcript row as GET /api/recordings/{id} returns it (spec/transcription.md). */

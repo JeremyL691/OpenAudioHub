@@ -23,6 +23,7 @@ function stampParts(ms: number): { h: string; m: string; s: string; ms: string }
 /** SubRip file body. Segments need timings. */
 export function buildSrt(segments: TimelineSegment[]): string {
     return segments
+        .filter((seg) => seg.timestamp_source !== "missing")
         .map((seg, i) => {
             const a = stampParts(seg.start_ms);
             const b = stampParts(seg.end_ms);
@@ -33,7 +34,7 @@ export function buildSrt(segments: TimelineSegment[]): string {
 
 /** WebVTT file body. Segments need timings. */
 export function buildVtt(segments: TimelineSegment[]): string {
-    const cues = segments.map((seg) => {
+    const cues = segments.filter((seg) => seg.timestamp_source !== "missing").map((seg) => {
         const a = stampParts(seg.start_ms);
         const b = stampParts(seg.end_ms);
         return `${a.h}:${a.m}:${a.s}.${a.ms} --> ${b.h}:${b.m}:${b.s}.${b.ms}\n${seg.text.trim()}\n`;

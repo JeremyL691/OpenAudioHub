@@ -430,15 +430,15 @@ Side effects: the summary record for the recording and user is created or replac
 
 - If a reply is empty and its finish reason is `length` (the output budget ran out), the same request is sent once more with `reasoning_effort: "low"` and the same budget.
 - If the retry fails or is also empty, the run fails with `UPSTREAM_BAD_RESPONSE`.
-- Google Gemini is not retried.
+- Transient availability errors on non-streaming text calls are retried by the shared upstream scheduler.
 
 ### Long transcripts
 
-- A transcript of 40,000 characters or less is sent in one request.
-- A longer transcript is split into ordered parts of at most 40,000 characters. Splits happen at line ends first, then at sentence ends (`.`, `!`, `?`, and their full-width forms). A sentence longer than the limit is cut.
-- Each part gets its own notes, using the same system message and output budget. Up to three parts run at once. The results keep their order.
+- A transcript is sent in one request if the rendered prompt, answer and reserve fit the model context. Unknown models use an 8,000-token local budget.
+- A longer transcript is split into ordered token-bounded parts. The splitter favors line and sentence ends and splits oversized text further as needed.
+- Notes use up to 1,024 output tokens. Up to three parts run at once. The results keep their order.
 - Each part's time range is estimated by spreading the recording's duration evenly over the characters of the transcript. The notes are joined with a heading for each part: `Part N (about <start> to <end>)`, with times as `m:ss`, or `h:mm:ss` from one hour on.
-- The template then runs once on the joined notes.
+- If needed, the notes are reduced in bounded rounds before applying the template. A request is refused when reduction cannot fit within the budget.
 - If a part returns no text, the run fails with `UPSTREAM_BAD_RESPONSE`.
 
 ### DELETE /api/recordings/{id}/summary
@@ -547,7 +547,8 @@ covers summaries and titles only.
 
 | Use | Temperature | Output budget | Timeout |
 | --- | --- | --- | --- |
-| Summary, and the notes for each long-transcript part | 0.5 | 16,384 tokens | 300 s |
+| Summary | 0.5 where supported | Up to 16,384 tokens or a quarter of the context | 300 s |
+| Notes for a transcript part | 0.5 where supported | 1,024 tokens | 300 s |
 | Title | 0.7 | 2,048 tokens | 60 s |
 | Provider test, chat probe | none set | 16 tokens (`max_tokens`) | 20 s |
 | Model listing | none | none | 10 s |

@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use crate::AppState;
+use crate::ai::budget::{context, estimate_tokens, split, tokens_of};
 use crate::db::now_ms;
 
 use super::capabilities::{Effort, EffortChoice, EffortDecision, resolve, support_for};
@@ -34,14 +35,13 @@ const MAX_CALLS: usize = 32;
 const MAX_INPUT_TOKENS: usize = 512_000;
 const MAX_OUTPUT_TOKENS: usize = 128_000;
 const MAX_CALL_OUTPUT: u32 = 16_384;
-const MIN_OUTPUT_TOKENS: u32 = 4_096;
+const MIN_OUTPUT_TOKENS: u32 = 256;
 /// The output budget of one part read while answering about a whole recording. A thinking model
 /// spends part of it before it writes, so it is well above what the notes themselves need.
-const NOTE_OUTPUT: u32 = 8_192;
+const NOTE_OUTPUT: u32 = 1_024;
 /// The most transcript one part holds, in estimated tokens, so a part is read closely.
 const NOTE_PART_TOKENS: usize = 60_000;
-/// The budget used for a model whose context size is not known.
-const UNKNOWN_CONTEXT_TOKENS: usize = 8_000;
+const CONTEXT_RESERVE: usize = 512;
 const TEMPERATURE: f64 = 0.5;
 /// The most earlier turns a question is read with, and the characters they may take.
 pub const HISTORY_TURNS: usize = 12;
@@ -249,8 +249,7 @@ async fn run(
         revision: &job.revision.hash,
         lease_owner: &lease_owner,
     };
-    let context = super::capabilities::context_window(&job.provider.name, &model)
-        .unwrap_or(UNKNOWN_CONTEXT_TOKENS);
+    let context = context(&job.provider.name, &model);
     let mut session = Session {
         state,
         job,
@@ -308,7 +307,7 @@ async fn material(session: &mut Session<'_>) -> Result<Material, Outcome> {
     let overhead = estimate_tokens(&answer_messages(session.job, &empty));
     let room = session
         .context
-        .saturating_sub(overhead + answer_output(session.context) as usize);
+        .saturating_sub(overhead + answer_output(session.context) as usize + CONTEXT_RESERVE);
     let rendered = render(units);
     let tokens = tokens_of(&rendered);
     if tokens <= room {
@@ -318,7 +317,7 @@ async fn material(session: &mut Session<'_>) -> Result<Material, Outcome> {
         });
     }
     if !session.job.whole {
-        let chars_budget = chars_for(room, &rendered, tokens).max(1_500);
+        let chars_budget = chars_for(room, &rendered, tokens).max(1);
         let selection = super::context::select(&session.job.question, units, chars_budget);
         return Ok(Material {
             units: selection.units,
@@ -328,10 +327,14 @@ async fn material(session: &mut Session<'_>) -> Result<Material, Outcome> {
     }
     let part_tokens = session
         .context
-        .saturating_sub(NOTE_OUTPUT as usize + 1_000)
+        .saturating_sub(
+            NOTE_OUTPUT as usize + 2 * CONTEXT_RESERVE + tokens_of(&session.job.question),
+        )
         .min(NOTE_PART_TOKENS);
-    let group_chars = chars_for(part_tokens, &rendered, tokens).max(2_000);
-    let notes = read_all(session, group_chars).await?;
+    if part_tokens < 512 || room < 512 {
+        return Err(context_limit());
+    }
+    let notes = read_all(session, part_tokens, room).await?;
     Ok(Material {
         notes: Some(notes),
         ..empty
@@ -363,18 +366,38 @@ fn answer_output(context: usize) -> u32 {
 }
 
 /// Reads every part of a long recording, keeping the source ids each note came from.
-async fn read_all(session: &mut Session<'_>, group_chars: usize) -> Result<String, Outcome> {
-    let mut groups: Vec<Vec<&Unit>> = Vec::new();
-    let mut current: Vec<&Unit> = Vec::new();
+async fn read_all(
+    session: &mut Session<'_>,
+    group_tokens: usize,
+    answer_room: usize,
+) -> Result<String, Outcome> {
+    let mut groups: Vec<String> = Vec::new();
+    let mut current = String::new();
     let mut size = 0usize;
     for unit in &session.job.units {
-        let chars = unit.render().chars().count() + 1;
-        if size + chars > group_chars && !current.is_empty() {
-            groups.push(std::mem::take(&mut current));
-            size = 0;
+        let rendered = unit.render();
+        let lines = if tokens_of(&rendered) > group_tokens {
+            split(&unit.text, group_tokens.saturating_sub(128))
+                .into_iter()
+                .map(|part| {
+                    let mut piece = unit.clone();
+                    piece.text = part.to_owned();
+                    piece.render()
+                })
+                .collect()
+        } else {
+            vec![rendered]
+        };
+        for line in lines {
+            let tokens = tokens_of(&line) + 1;
+            if size + tokens > group_tokens && !current.is_empty() {
+                groups.push(std::mem::take(&mut current));
+                size = 0;
+            }
+            size += tokens;
+            current.push_str(&line);
+            current.push('\n');
         }
-        size += chars;
-        current.push(unit);
     }
     if !current.is_empty() {
         groups.push(current);
@@ -387,12 +410,7 @@ async fn read_all(session: &mut Session<'_>, group_chars: usize) -> Result<Strin
     }
     let total = groups.len();
     let mut notes = Vec::new();
-    for (index, group) in groups.iter().enumerate() {
-        let text = group
-            .iter()
-            .map(|unit| unit.render())
-            .collect::<Vec<_>>()
-            .join("\n");
+    for (index, text) in groups.iter().enumerate() {
         let messages = json!([
             {
                 "role": "system",
@@ -408,11 +426,7 @@ async fn read_all(session: &mut Session<'_>, group_chars: usize) -> Result<Strin
                 )
             },
         ]);
-        let input = estimate_tokens(&messages);
-        if let Err((code, message)) = session.budget.reserve(input, NOTE_OUTPUT) {
-            return Err(Outcome::failed(code, message));
-        }
-        let answer = call(session, &messages, NOTE_OUTPUT).await?;
+        let answer = note(session, &messages).await?;
         notes.push(format!(
             "Part {} of {}:\n{}",
             index + 1,
@@ -420,7 +434,50 @@ async fn read_all(session: &mut Session<'_>, group_chars: usize) -> Result<Strin
             answer.trim()
         ));
     }
-    Ok(notes.join("\n\n"))
+    let mut combined = notes.join("\n\n");
+    for _ in 0..3 {
+        if tokens_of(&combined) <= answer_room {
+            return Ok(combined);
+        }
+        let mut next = Vec::new();
+        for part in split(&combined, group_tokens) {
+            let messages = json!([
+                { "role": "system", "content": "Condense these notes without inventing facts or source identifiers. Keep the precise [src_N] identifiers after each fact." },
+                { "role": "user", "content": format!("Question: {}\n\n{part}", session.job.question) }
+            ]);
+            next.push(note(session, &messages).await?);
+        }
+        let next = next.join("\n\n");
+        if tokens_of(&next) >= tokens_of(&combined) {
+            break;
+        }
+        combined = next;
+    }
+    if tokens_of(&combined) <= answer_room {
+        Ok(combined)
+    } else {
+        Err(context_limit())
+    }
+}
+
+fn context_limit() -> Outcome {
+    Outcome::failed(
+        "CHAT_LIMIT_REACHED",
+        "This question and its transcript material do not fit the model's context.".to_owned(),
+    )
+}
+
+async fn note(session: &mut Session<'_>, messages: &Value) -> Result<String, Outcome> {
+    let input = estimate_tokens(messages);
+    if input + NOTE_OUTPUT as usize + CONTEXT_RESERVE > session.context
+        || session.budget.calls + 1 >= MAX_CALLS
+    {
+        return Err(context_limit());
+    }
+    if let Err((code, message)) = session.budget.reserve(input, NOTE_OUTPUT) {
+        return Err(Outcome::failed(code, message));
+    }
+    call(session, messages, NOTE_OUTPUT).await
 }
 
 /// Writes the answer, streaming it into the saved text.
@@ -431,9 +488,12 @@ async fn write(
 ) -> Outcome {
     let messages = answer_messages(session.job, &material);
     let input = estimate_tokens(&messages);
-    let room = session.context.saturating_sub(input);
+    let room = session.context.saturating_sub(input + CONTEXT_RESERVE);
     let mut budget = session.budget;
-    let output = answer_output(session.context).min(room.max(MIN_OUTPUT_TOKENS as usize) as u32);
+    if room < MIN_OUTPUT_TOKENS as usize {
+        return context_limit();
+    }
+    let output = answer_output(session.context).min(room as u32);
     if let Err((code, message)) = budget.reserve(input, output) {
         return Outcome::failed(code, message);
     }
@@ -658,20 +718,6 @@ async fn save(
     }
     hub.send(super::hub::HubEvent::Done);
     Ok(())
-}
-
-/// A rough token count. A character of a script written without spaces counts as a token and other
-/// text as about four characters per token, so the estimate over-counts rather than under-counts.
-fn estimate_tokens(messages: &Value) -> usize {
-    tokens_of(&messages.to_string()) + 16
-}
-
-/// Tokens a text is likely to cost, counted high: a token for each CJK character and one for
-/// every four others.
-fn tokens_of(text: &str) -> usize {
-    let wide = text.chars().filter(|c| *c as u32 >= 0x2e80).count();
-    let narrow = text.chars().count() - wide;
-    wide + narrow.div_ceil(4).max(1)
 }
 
 /// The effort a choice resolves to on a model, and whether the model's levels are known.

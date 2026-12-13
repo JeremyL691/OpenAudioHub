@@ -161,8 +161,8 @@ The transcript, the question and the recent conversation with the same revision.
 
 Each unit is sent as one line: its source id in brackets, its time as `m:ss` or `h:mm:ss` when it has one, its speaker when known, and its text. For example `[src_12] 3:14 Speaker 1: We ship on Friday.`
 
-- A transcript is sent whole when it fits the model's context after the instructions, the recent conversation and room for the answer. The room for the answer is 16,384 tokens, or a quarter of a smaller context, and never less than 4,096. Tokens are estimated from the text: about one per Chinese, Japanese or Korean character and one per four other characters.
-- A question about the recording as a whole reads a long transcript in parts of at most about 60,000 tokens. Each part may use 8,192 output tokens, so a thinking model has room to write its notes.
+- A transcript is sent whole when it fits after the instructions, recent conversation, output and a safety reserve. The answer gets up to 16,384 tokens or a quarter of a smaller context; the minimum needed to send a call is 256. Tokens are estimated: about one per Chinese, Japanese or Korean character and one per four other characters.
+- A question about the whole recording reads token-bounded parts, with smaller parts on smaller models. Each part can use 1,024 output tokens. If the combined notes exceed the answer's input budget, they are reduced in bounded rounds while retaining source markers.
 - A question about a passage, a name, a number or a moment is answered from the passages found by searching the transcript, in the question's own words and in the transcript's language. A passage is a run of neighbouring units of about 1,000 characters, and the passages next to a match are sent with it. The passages keep their order.
 - A question about the recording as a whole, such as its decisions or every action item, is answered after every part of the transcript has been read.
 - The recent conversation is the newest complete turns of the same revision, at most 12, and less when the budget requires it.

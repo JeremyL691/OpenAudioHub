@@ -100,12 +100,17 @@ fn chunk_items(chunk: &ChunkIn) -> Option<Vec<Item>> {
 }
 
 pub fn merge(chunks: &[ChunkIn]) -> Merged {
-    let text = chunks
-        .iter()
-        .map(|c| c.result.text.trim())
-        .filter(|t| !t.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n");
+    let mut pieces = Vec::new();
+    for (index, chunk) in chunks.iter().enumerate() {
+        let mut text = chunk.result.text.trim();
+        if index > 0 && chunk.start_sample < chunks[index - 1].end_sample {
+            text = trim_duplicate_prefix(chunks[index - 1].result.text.trim(), text);
+        }
+        if !text.is_empty() {
+            pieces.push(text);
+        }
+    }
+    let text = pieces.join("\n\n");
     let language = match chunks.first().and_then(|c| c.result.language.clone()) {
         Some(first)
             if chunks
@@ -118,14 +123,38 @@ pub fn merge(chunks: &[ChunkIn]) -> Merged {
     };
 
     let mut items: Vec<Item> = Vec::new();
-    let mut needs_alignment = false;
+    let mut gaps = Vec::new();
     for chunk in chunks {
         match chunk_items(chunk) {
-            Some(mut found) => items.append(&mut found),
-            None => needs_alignment = true,
+            Some(found) => {
+                let chunk_start_ms = ms_round(chunk.start_sample as f64 / SAMPLE_RATE * 1000.0);
+                for item in found {
+                    let duplicated = items
+                        .iter()
+                        .rev()
+                        .take_while(|old| old.end_ms > chunk_start_ms)
+                        .any(|old| {
+                            old.chunk_index != item.chunk_index
+                                && old.start_ms < item.end_ms
+                                && item.start_ms < old.end_ms
+                                && old.text.trim().eq_ignore_ascii_case(item.text.trim())
+                        });
+                    if !duplicated {
+                        items.push(item);
+                    }
+                }
+            }
+            None => gaps.push(json!({
+                "start_ms": ms_round(chunk.start_sample as f64 / SAMPLE_RATE * 1000.0),
+                "end_ms": ms_round(chunk.end_sample as f64 / SAMPLE_RATE * 1000.0),
+                "text": chunk.result.text.trim(),
+                "chunk_index": chunk.index,
+                "timestamp_source": "missing",
+            })),
         }
     }
-    if needs_alignment {
+    let needs_alignment = !gaps.is_empty();
+    if needs_alignment && items.is_empty() {
         return Merged {
             transcript: Transcript {
                 text,
@@ -142,12 +171,14 @@ pub fn merge(chunks: &[ChunkIn]) -> Merged {
     let normalized = items.iter().any(|i| i.correction.is_some());
     let timestamp_source = if items.is_empty() {
         None
+    } else if needs_alignment {
+        Some("partial")
     } else if normalized {
         Some("normalized")
     } else {
         Some("native")
     };
-    let timeline = items
+    let mut timeline: Vec<_> = items
         .iter()
         .map(|i| {
             let source = if i.correction.is_some() {
@@ -164,6 +195,7 @@ pub fn merge(chunks: &[ChunkIn]) -> Merged {
             });
             if let Some(speaker) = &i.speaker {
                 v["speaker_id"] = json!(speaker);
+                v["speaker_scope"] = json!("chunk");
             }
             if let Some((original, normalized_end)) = i.correction {
                 v["timestamp_correction"] = json!({
@@ -176,6 +208,8 @@ pub fn merge(chunks: &[ChunkIn]) -> Merged {
             v
         })
         .collect();
+    timeline.extend(gaps);
+    timeline.sort_by_key(|row| row["start_ms"].as_i64());
     let segments = items
         .into_iter()
         .map(|i| Segment {
@@ -193,7 +227,32 @@ pub fn merge(chunks: &[ChunkIn]) -> Merged {
         },
         timeline,
         timestamp_source,
-        needs_alignment: false,
+        needs_alignment,
+    }
+}
+
+fn trim_duplicate_prefix<'a>(left: &str, right: &'a str) -> &'a str {
+    let left: Vec<_> = left.split_whitespace().collect();
+    let right_words: Vec<_> = right.split_whitespace().take(9).collect();
+    let matches = (2..=left.len().min(right_words.len()).min(8))
+        .rev()
+        .find(|&count| {
+            left[left.len() - count..]
+                .iter()
+                .zip(&right_words[..count])
+                .all(|(a, b)| {
+                    let trim = |c: char| c.is_ascii_punctuation();
+                    let a = a.trim_matches(trim);
+                    !a.is_empty() && a.eq_ignore_ascii_case(b.trim_matches(trim))
+                })
+        });
+    match matches {
+        Some(count) if count < right_words.len() => {
+            let offset = right_words[count].as_ptr() as usize - right.as_ptr() as usize;
+            &right[offset..]
+        }
+        Some(_) => "",
+        None => right,
     }
 }
 
@@ -299,5 +358,18 @@ mod tests {
         ]);
         assert!(m.needs_alignment);
         assert_eq!(m.transcript.language, None);
+        assert_eq!(m.timestamp_source, Some("partial"));
+        assert_eq!(m.timeline[0]["timestamp_source"], "native");
+        assert_eq!(m.timeline[1]["timestamp_source"], "missing");
+        assert_eq!(m.timeline[1]["text"], "hello");
+    }
+
+    #[test]
+    fn overlap_removes_only_matching_boundary_words() {
+        assert_eq!(
+            trim_duplicate_prefix("one two Three!", "two three. four"),
+            "four"
+        );
+        assert_eq!(trim_duplicate_prefix("one two", "two three"), "two three");
     }
 }

@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use crate::AppState;
 use crate::error::{ApiResult, AppError};
 
+pub(crate) mod budget;
 pub(crate) mod scheduler;
 
 pub const OPENAI_BASE: &str = "https://api.openai.com/v1";

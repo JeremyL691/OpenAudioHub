@@ -34,6 +34,7 @@ pub fn router() -> Router<AppState> {
 
 /// Starts the pipeline worker.
 pub fn spawn(state: &AppState) {
+    tokio::spawn(prune_failed_workdirs(state.clone()));
     let worker_state = state.clone();
     crate::jobs::spawn_workers(
         state.db.clone(),
@@ -43,6 +44,55 @@ pub fn spawn(state: &AppState) {
         MAX_JOB_ATTEMPTS,
         move |job| run::run(worker_state.clone(), job),
     );
+}
+
+async fn prune_failed_workdirs(state: AppState) {
+    const DAY_MS: i64 = 86_400_000;
+    let days =
+        crate::config::number("AUDIO_PIPELINE_FAILED_RETENTION_DAYS", 7, 1, 365).unwrap_or(7);
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
+    loop {
+        interval.tick().await;
+        let cutoff = crate::db::now_ms() - days as i64 * DAY_MS;
+        if let Err(error) = prune_failed_before(&state, cutoff).await {
+            tracing::warn!(%error, "Could not prune failed audio jobs");
+        }
+    }
+}
+
+async fn prune_failed_before(state: &AppState, cutoff: i64) -> Result<(), sqlx::Error> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM jobs WHERE kind = 'pipeline' AND state = 'failed' AND finished_at < ?",
+    )
+    .bind(cutoff)
+    .fetch_all(&state.db)
+    .await?;
+    for id in ids {
+        let mut tx = crate::db::begin_write(&state.db).await?;
+        let eligible: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE id = ? AND state = 'failed' AND finished_at < ?)",
+        )
+        .bind(&id)
+        .bind(cutoff)
+        .fetch_one(&mut *tx)
+        .await?;
+        if eligible {
+            let dir = run::pipeline_dir(state, &id);
+            let detached = dir.with_file_name(format!(".expired-{id}"));
+            match tokio::fs::rename(&dir, &detached).await {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => tracing::warn!(%e, "Could not detach expired audio work directory"),
+            }
+            tx.commit().await?;
+            if let Err(e) = tokio::fs::remove_dir_all(detached).await
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(%e, "Could not remove expired audio work directory");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Replaces the recording's active pipeline job before a forced manual run: the job is

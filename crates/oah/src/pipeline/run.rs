@@ -24,8 +24,6 @@ use crate::transcribe::{self, Options, Saved};
 
 /// Chunk sends that run at once (stt_concurrency).
 const STT_CONCURRENCY: usize = 3;
-/// The provider's per-chunk limits (170 s and 50 MIB).
-const MAX_CHUNK_SAMPLES: u64 = 2_720_000;
 const MAX_WAV_BYTES: usize = 50 * 1024 * 1024;
 const MAX_DURATION_MS: i64 = 86_400_000;
 const MAX_DECODED_SAMPLES: u64 = 1_382_400_320;
@@ -52,6 +50,7 @@ fn resume_budget(pcm_bytes: u64, pcm_exists: bool) -> u64 {
 }
 
 /// Why a step stopped the job early.
+#[derive(Debug)]
 pub enum Stop {
     /// Terminal failure with the stored error type and message.
     Fail { code: &'static str, message: String },
@@ -358,7 +357,22 @@ async fn process(state: &AppState, job: &Job) -> Step<()> {
 
     let probs = speech_probs(state, &lease, &dir, &pcm, samples).await?;
     let spans = plan::speech_spans(&probs, samples);
-    create_plan(db, id, &pcm, &plan::plan_chunks(&spans, &probs, samples)).await?;
+    let policy = plan::ChunkPolicy::for_provider(&provider.name);
+    if policy.max_samples < 16_000 {
+        return Err(Stop::Fail {
+            code: "LimitError",
+            message: "The provider's upload budget is too small for one second of WAV audio."
+                .into(),
+        });
+    }
+    ensure_request_fingerprint(db, &lease, &provider, &options, policy).await?;
+    create_plan(
+        db,
+        id,
+        &pcm,
+        &plan::plan_with_policy(&spans, &probs, samples, policy),
+    )
+    .await?;
 
     set_phase(db, &lease, "transcribing").await?;
     guard(jobs::set_progress(db, id, lease.lease_gen, 0.68).await?)?;
@@ -367,6 +381,7 @@ async fn process(state: &AppState, job: &Job) -> Step<()> {
         lease: &lease,
         provider: &provider,
         options: &options,
+        policy,
         pcm: &pcm,
         dir: &dir,
     };
@@ -431,6 +446,57 @@ async fn process(state: &AppState, job: &Job) -> Step<()> {
     )
     .await?;
     let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+async fn ensure_request_fingerprint(
+    db: &SqlitePool,
+    lease: &Lease,
+    provider: &Provider,
+    options: &Options,
+    policy: plan::ChunkPolicy,
+) -> Step<()> {
+    let fields = serde_json::json!([
+        provider.id,
+        provider.name,
+        provider.base_url,
+        options.model,
+        options.language,
+        options.diarize,
+        options.speaker_count,
+        policy.max_samples,
+        policy.join_short_runs,
+        policy.overlap_weak_cuts,
+    ]);
+    let fingerprint = hex::encode(Sha256::digest(fields.to_string()));
+    let mut tx = crate::db::begin_write(db).await?;
+    let current: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT request_fingerprint FROM pipeline_runs
+         WHERE job_id = ? AND phase <> 'cancelled'
+         AND EXISTS (SELECT 1 FROM jobs WHERE id = ? AND state = 'running' AND lease_gen = ?)",
+    )
+    .bind(&lease.id)
+    .bind(&lease.id)
+    .bind(lease.lease_gen)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(current) = current else {
+        tx.rollback().await?;
+        check_cancel(db, &lease.id).await?;
+        return Err(Stop::LeaseLost);
+    };
+    if current.as_deref() != Some(&fingerprint) {
+        sqlx::query("DELETE FROM pipeline_chunks WHERE job_id = ?")
+            .bind(&lease.id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE pipeline_runs SET request_fingerprint = ? WHERE job_id = ?")
+            .bind(fingerprint)
+            .bind(&lease.id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -726,6 +792,7 @@ struct Ctx<'a> {
     lease: &'a Lease,
     provider: &'a Provider,
     options: &'a Options,
+    policy: plan::ChunkPolicy,
     pcm: &'a Path,
     dir: &'a Path,
 }
@@ -769,7 +836,7 @@ async fn transcribe_one(ctx: &Ctx<'_>, index: i64, start: u64, end: u64) -> Step
     let samples = end - start;
     let pcm = read_pcm(ctx.pcm, start, end).await?;
     let wav = wav_bytes(&pcm);
-    if samples > MAX_CHUNK_SAMPLES {
+    if samples > ctx.policy.max_samples {
         return record_failure(
             db,
             ctx.lease,
@@ -1311,6 +1378,43 @@ mod tests {
         .execute(&state.db)
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_changed_model_invalidates_completed_chunks() {
+        let (state, _dir) = save_state().await;
+        let lease = test_lease();
+        set_phase(&state.db, &lease, "transcribing").await.unwrap();
+        let provider = Provider {
+            name: "OpenAI".into(),
+            ..Default::default()
+        };
+        let policy = plan::ChunkPolicy::for_provider(&provider.name);
+        let mut options = Options {
+            filename: "Fixture".into(),
+            model: "whisper-1".into(),
+            language: None,
+            diarize: false,
+            speaker_count: None,
+        };
+        ensure_request_fingerprint(&state.db, &lease, &provider, &options, policy)
+            .await
+            .unwrap();
+        seed_chunk(&state, 0).await;
+        store_success(&state.db, &lease, 0, "{}").await.unwrap();
+        ensure_request_fingerprint(&state.db, &lease, &provider, &options, policy)
+            .await
+            .unwrap();
+        let count = || {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM pipeline_chunks")
+                .fetch_one(&state.db)
+        };
+        assert_eq!(count().await.unwrap(), 1);
+        options.model = "gpt-transcribe".into();
+        ensure_request_fingerprint(&state.db, &lease, &provider, &options, policy)
+            .await
+            .unwrap();
+        assert_eq!(count().await.unwrap(), 0);
     }
 
     #[tokio::test]

@@ -12,6 +12,32 @@ const TARGET: u64 = 1_920_000;
 pub const MAX_CHUNK: u64 = 2_720_000;
 /// Lower cut limit (78 s, 65% of the target).
 const LOWER: u64 = 1_248_000;
+const MAX_JOIN_GAP: u64 = 8 * 16_000;
+const OVERLAP: u64 = 8_000;
+
+#[derive(Clone, Copy)]
+pub struct ChunkPolicy {
+    pub max_samples: u64,
+    pub join_short_runs: bool,
+    pub overlap_weak_cuts: bool,
+}
+
+impl ChunkPolicy {
+    pub fn for_provider(provider: &str) -> Self {
+        let max_bytes = match provider {
+            "ElevenLabs" => 128 * 1024 * 1024,
+            "Google Gemini" | "OpenRouter" => 14 * 1024 * 1024,
+            "SiliconFlow (China)" => 50_000_000,
+            _ => crate::config::number("WHISPER_MAX_BYTES", 24 * 1024 * 1024, 1, 25 * 1024 * 1024)
+                .unwrap_or(24 * 1024 * 1024),
+        };
+        Self {
+            max_samples: MAX_CHUNK.min(max_bytes.saturating_sub(44) / 2).max(1),
+            join_short_runs: true,
+            overlap_weak_cuts: true,
+        }
+    }
+}
 
 // Byte thresholds from round(p * 255), and frame counts from the spec (32 ms frames).
 const THRESHOLD: u8 = 128;
@@ -66,7 +92,29 @@ pub fn speech_spans(probs: &[u8], total_samples: u64) -> Vec<(u64, u64)> {
 
 /// Chunk cuts `(start, end)` over the speech spans. Chunks are adjacent inside a run
 /// and never cross a run boundary, so long silences are left out.
+#[cfg(test)]
 pub fn plan_chunks(spans: &[(u64, u64)], probs: &[u8], total_samples: u64) -> Vec<(u64, u64)> {
+    plan_with_policy(
+        spans,
+        probs,
+        total_samples,
+        ChunkPolicy {
+            max_samples: MAX_CHUNK,
+            join_short_runs: false,
+            overlap_weak_cuts: false,
+        },
+    )
+}
+
+pub fn plan_with_policy(
+    spans: &[(u64, u64)],
+    probs: &[u8],
+    total_samples: u64,
+    policy: ChunkPolicy,
+) -> Vec<(u64, u64)> {
+    let max_samples = policy.max_samples;
+    let target = TARGET.min(max_samples);
+    let lower_offset = LOWER.min(target);
     // Runs as (start, end, first span index, last span index).
     let mut groups: Vec<(usize, usize)> = Vec::new();
     for i in 0..spans.len() {
@@ -86,26 +134,54 @@ pub fn plan_chunks(spans: &[(u64, u64)], probs: &[u8], total_samples: u64) -> Ve
         let run_spans = &spans[a..=b];
         let mut cursor = run_start;
         while cursor < run_end {
-            if run_end - cursor <= MAX_CHUNK {
+            if run_end - cursor <= max_samples {
                 out.push((cursor, run_end));
                 break;
             }
-            let lower = cursor + LOWER;
-            let upper = (cursor + MAX_CHUNK).min(run_end);
-            let cut = best_pause(run_spans, lower, upper, cursor + TARGET)
-                .or_else(|| quietest(probs, cursor + TARGET, upper))
+            let lower = cursor + lower_offset;
+            let upper = (cursor + max_samples).min(run_end);
+            let pause = best_pause(run_spans, lower, upper, cursor + target);
+            let cut = pause
+                .or_else(|| quietest(probs, cursor + target, upper))
                 .unwrap_or(upper);
             // Step 5 of the spec: never stall or go backwards.
             let cut = if cut <= cursor {
-                run_end.min(cursor + MAX_CHUNK)
+                run_end.min(cursor + max_samples)
             } else {
                 cut
             };
             out.push((cursor, cut));
-            cursor = cut;
+            let weak_cut = pause.is_none() && cut_probability(probs, cut) >= THRESHOLD;
+            cursor = if weak_cut && policy.overlap_weak_cuts {
+                cut - OVERLAP.min((cut - cursor) / 8)
+            } else {
+                cut
+            };
         }
     }
-    out
+    if !policy.join_short_runs {
+        return out;
+    }
+    let mut joined: Vec<(u64, u64)> = Vec::new();
+    for (start, end) in out {
+        if let Some(previous) = joined.last_mut()
+            && start >= previous.1
+            && start - previous.1 <= MAX_JOIN_GAP
+            && end - previous.0 <= target
+        {
+            previous.1 = end;
+        } else {
+            joined.push((start, end));
+        }
+    }
+    joined
+}
+
+fn cut_probability(probs: &[u8], cut: u64) -> u8 {
+    probs
+        .get((cut.saturating_sub(1) / FRAME) as usize)
+        .copied()
+        .unwrap_or_default()
 }
 
 /// Longest gap whose next span starts in `[lower, upper]`; ties go to the cut nearest `target`, then the earlier one.
@@ -137,6 +213,42 @@ fn quietest(probs: &[u8], lo: u64, hi: u64) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adjacent_short_runs_keep_the_original_silence_and_fit_the_budget() {
+        let spans = [(0, 160_000), (208_000, 368_000), (520_000, 680_000)];
+        let policy = ChunkPolicy {
+            max_samples: 400_000,
+            join_short_runs: true,
+            overlap_weak_cuts: true,
+        };
+        assert_eq!(
+            plan_with_policy(&spans, &[], 696_000, policy),
+            vec![(0, 368_800), (520_000, 680_800)]
+        );
+    }
+
+    #[test]
+    fn weak_speech_cut_overlaps_without_exceeding_the_upload_budget() {
+        let final_sample = 16_000_000;
+        let probs = vec![255; (final_sample / FRAME) as usize + 1];
+        let policy = ChunkPolicy {
+            max_samples: 1_000_000,
+            join_short_runs: true,
+            overlap_weak_cuts: true,
+        };
+        let chunks = plan_with_policy(&[(0, final_sample)], &probs, final_sample, policy);
+        assert!(
+            chunks
+                .windows(2)
+                .all(|pair| pair[0].1 - pair[1].0 == OVERLAP)
+        );
+        assert!(
+            chunks
+                .iter()
+                .all(|(start, end)| end - start <= policy.max_samples)
+        );
+    }
 
     fn probs(parts: &[(usize, u8)]) -> Vec<u8> {
         parts
