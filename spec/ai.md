@@ -11,29 +11,29 @@ This file covers how a user connects AI providers, and how summaries and titles 
 
 ## Provider presets
 
-A preset is a built-in definition. A provider whose `provider` name equals a preset name gets that preset's base URL, default model and capabilities. Any other name is accepted. Such a provider can transcribe and enhance, has no default base URL, and uses the OpenAI default base URL `https://api.openai.com/v1` only where a base URL is needed and none is stored.
+A preset is a built-in definition. A provider whose `provider` name equals a preset name gets that preset's base URL, default model and capabilities. Any other name is accepted. Such a provider can transcribe and enhance, has no default base URL, and requires an explicit valid `http` or `https` base URL without embedded credentials (it never falls back to `https://api.openai.com/v1`).
 
 | Name | Default base URL | Default model | Transcription | Enhancement | Notes |
 | --- | --- | --- | --- | --- | --- |
-| `Google Gemini` | `https://generativelanguage.googleapis.com/v1beta` | `gemini-2.0-flash` | yes, native audio | yes, native API | Custom base URL override is supported (proxies and custom gateways append `/models/{model}:{action}`). Audio larger than 20 MB is automatically compressed with Opus. Lists audio models and chat models. |
-| `ElevenLabs` | `https://api.elevenlabs.io/v1` | `scribe_v2` | yes, Scribe | no | Provides bundled Scribe suggestions and supports live model discovery. |
-| `OpenAI` | `https://api.openai.com/v1` | `whisper-1` | yes | yes | |
-| `Groq` | `https://api.groq.com/openai/v1` | `whisper-large-v3-turbo` | yes | yes | |
-| `Together AI` | `https://api.together.xyz/v1` | `openai/whisper-large-v3` | yes | yes | |
-| `OpenRouter` | `https://openrouter.ai/api/v1` | `google/gemini-2.5-flash-lite` | yes, through chat completions with the audio attached | yes | Model list is filtered to audio input models. |
+| `Google Gemini` | `https://generativelanguage.googleapis.com/v1beta` | `gemini-3.5-transcribe` | yes, native audio | yes, native API | Chat model `gemini-2.5-flash`. The audio capability selects the protocol without model fallback. `generateContent`, `interactions`, and Files API calls honor the configured proxy. Desktop and single-user allow explicit local or private proxy URLs; multi-user requires and pins public DNS results. Malformed, slash-only, query/fragment, `OPENAI_BASE`, or disallowed URLs are rejected. Redirects are disabled, Interactions sends `"store": false`, and audio over the inline request budget uses the Files API. |
+| `ElevenLabs` | `https://api.elevenlabs.io/v1` | `scribe_v2` | yes, Scribe | no | Provides bundled Scribe suggestions (`scribe_v2`, `scribe_v2_medical`, `scribe_v1`) and supports live model discovery. Redirects are disabled so `xi-api-key` is never forwarded cross-origin. |
+| `OpenAI` | `https://api.openai.com/v1` | `whisper-1` | yes | yes | Chat model `gpt-4o-mini`. Chat model list available. |
+| `Groq` | `https://api.groq.com/openai/v1` | `whisper-large-v3-turbo` | yes | yes | Chat model `llama-3.1-8b-instant`. Chat model list available. |
+| `Together AI` | `https://api.together.ai/v1` | `openai/whisper-large-v3` | yes | yes | Chat model `meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo`. Chat model list available (accepts both wrapped and bare JSON arrays). |
+| `OpenRouter` | `https://openrouter.ai/api/v1` | `google/gemini-2.5-flash` | yes, dedicated STT or audio chat | yes | Chat model `google/gemini-2.5-flash`. Audio discovery combines the STT catalog and chat models with `audio` input. |
 | `SiliconFlow (China)` | `https://api.siliconflow.cn/v1` | `FunAudioLLM/SenseVoiceSmall` | yes | yes | Chat model `Qwen/Qwen2.5-7B-Instruct`. Chat model list available. |
-| `OpenCode Go` | `https://opencode.ai/inference/go/v1` | `deepseek-v4.1-flash` | no | yes | Chat model list available. Every request carries the header `x-opencode-session`, from `OPENCODE_GO_SESSION_ID` or the value `openaudiohub`. |
-| `LM Studio` | `http://localhost:1234/v1` | none | yes | yes | |
-| `Ollama` | `http://localhost:11434/v1` | none | yes | yes | |
-| `Custom` | none | none | yes | yes | The base URL must be set in practice. |
+| `OpenCode Go` | `https://opencode.ai/zen/go/v1` | `deepseek-v4.1-flash` | no | yes | Chat model `deepseek-v4.1-flash`. Chat model list available. Every request carries `x-opencode-session`, from `OPENCODE_GO_SESSION_ID`, a per-recording or per-chat session id, or `openaudiohub`. |
+| `LM Studio` | `http://localhost:1234/v1` | none | no | yes | Chat model list available. Localhost URLs do not require an API key in desktop and single-user deployments. |
+| `Ollama` | `http://localhost:11434/v1` | none | yes | yes | Chat model list available. Localhost URLs do not require an API key in desktop and single-user deployments. |
+| `Custom` | none | none | yes | yes | Chat model list available. Requires an explicit valid `http` or `https` base URL. |
 
 "None" means the preset has no default: the caller must supply the value, or the request fails.
 
 Other rules that apply to every provider:
 
-- The API key is required when a provider is created, including for local providers such as Ollama.
-- Only `ElevenLabs` cannot enhance. Only `OpenCode Go` cannot transcribe. Names that are not presets can do both.
-- A transcription model is recognised by name, case-insensitively: the name contains `whisper`, `asr`, `sensevoice`, `telespeech`, `transcribe`, `scribe`, `parakeet`, or `speech`.
+- The API key is required across create, update, probe, model listing, and runtime calls for the final effective `(baseUrl, apiKey)` pair, except in desktop and single-user deployments for `Ollama` and `LM Studio` pointing at a localhost URL (`localhost`, `127.0.0.1`, or `::1`), where an empty key is accepted and no `Authorization` header is sent. Multi-user deployments always require an API key even for localhost URLs.
+- Only `ElevenLabs` cannot enhance. `OpenCode Go` and `LM Studio` cannot transcribe. Names that are not presets can do both.
+- A transcription model is recognised by name, case-insensitively: the name contains `whisper`, `asr`, `sensevoice`, `telespeech`, `transcribe`, `scribe`, `parakeet`, `speech`, or `voxtral`.
 
 ## Keys and masking
 
@@ -205,7 +205,7 @@ Request body (JSON):
 
 Behaviour:
 
-- With `id`, the stored key is used unless `apiKey` is non-empty. Non-empty body values override the stored ones.
+- With `id`, the stored key is used unless `apiKey` is non-empty, and only when the requested provider and target URL origin (scheme, host, port) match the stored provider. Testing a different origin requires supplying `apiKey` explicitly. Non-empty body values override the stored ones.
 - If no model is found, the answer is `{ "ok": false, "kind": "chat", "error": "No model is set." }`.
 - When `kind` is `"chat"`, a chat probe is performed. When `kind` is `"transcription"` or `"audio"`, a transcription probe is performed if the provider can transcribe. When `kind` is omitted, the kind is `transcription` when the provider cannot enhance, when the model is a transcription model, or when the model is in the Google Gemini audio list. Otherwise it is `chat`.
 - A transcription probe sends one second of silent audio; a well-formed empty transcript is valid. A chat probe sends `Reply with OK.` with a 256-token output budget.
@@ -230,7 +230,8 @@ Response: `200 OK` in every case where the request itself was valid. Upstream fa
 | Network failure | `The provider could not be reached.` |
 | HTTP 401 or 403 | `The provider rejected the API key.` |
 | HTTP 429 | `The provider is rate limiting requests.` |
-| Other HTTP error | `The provider answered with HTTP <code>.` |
+| HTTP 400 or 422 with upstream message | `The provider answered with HTTP <code>: <detail>` (key masked, capped at 300 characters) |
+| Any other HTTP error | `The provider answered with HTTP <code>.` |
 
 Errors:
 
@@ -272,12 +273,12 @@ With `refresh: true`:
 
 Without `refresh` (legacy picker behavior):
 
-- `audio` on `Google Gemini` returns the fixed list `gemini-3.5-transcribe`, `gemini-2.5-flash`, `gemini-2.5-pro`, `gemini-2.0-flash`, `gemini-1.5-flash`, `gemini-1.5-pro`. No upstream call.
-- `chat` on `Google Gemini` returns the fixed list `gemini-2.5-flash`, `gemini-2.5-pro`, `gemini-2.0-flash`, `gemini-1.5-flash`, `gemini-1.5-pro`. No upstream call.
-- `audio` on `ElevenLabs` returns the fixed list `scribe_v2`, `scribe_v1`. No upstream call.
-- `audio` on `OpenRouter` lists `{baseUrl}/models`, keeps the models whose `architecture.input_modalities` includes `audio`, and sorts them by name, then id. `name` is the model name, or the id when there is none.
-- `chat` on a preset that lists chat models (`SiliconFlow (China)`, `OpenCode Go`) lists `{baseUrl}/models`, removes ids containing `embed`, `rerank` or `tts` (case-insensitive), sorts by id, and sets `name` to the id.
-- Other combinations, including any custom provider name, return `{ "models": [] }` without an upstream call.
+- `audio` on `Google Gemini` returns the fixed list `gemini-3.5-transcribe`, `gemini-3.8-flash`, `gemini-3.8-pro`, `gemini-4-argon`, `gemini-3.5-flash-lite`, `gemini-3.6-flash`, `gemini-2.5-flash`, `gemini-2.5-pro`, `gemini-2.5-flash-lite`. No upstream call.
+- `chat` on `Google Gemini` returns the fixed list `gemini-3.8-flash`, `gemini-3.8-pro`, `gemini-4-argon`, `gemini-3.5-flash-lite`, `gemini-3.6-flash`, `gemini-2.5-flash`, `gemini-2.5-pro`, `gemini-2.5-flash-lite`. No upstream call.
+- `audio` on `ElevenLabs` returns the fixed list `scribe_v2`, `scribe_v2_medical`, `scribe_v1`. No upstream call.
+- `audio` on `OpenRouter` combines audio-capable chat entries from `{baseUrl}/models` with the dedicated catalog at `{baseUrl}/audio/transcriptions/models`. Dedicated STT takes precedence for IDs in both catalogs. Entries sort by name, then id; the id is used as the name when none is available.
+- `chat` on any preset that lists chat models (`OpenAI`, `Groq`, `Together AI`, `OpenRouter`, `SiliconFlow (China)`, `OpenCode Go`, `LM Studio`, `Ollama`, `Custom`) lists `{baseUrl}/models` (accepting either `{ "data": [...] }` or a bare JSON array `[...]`), removes transcription, embedding, reranking, image-generation, TTS, moderation, and realtime model ids (case-insensitive), sorts by id, and sets `name` to the id.
+- Other combinations return `{ "models": [] }` without an upstream call.
 - The upstream call has a 10-second timeout.
 
 Errors:
@@ -407,7 +408,7 @@ Side effects: the summary record for the recording and user is created or replac
 
 - Provider: the enhancement default, when it can enhance. Otherwise the oldest provider that can enhance. Transcription-only providers are never used. See [Concepts](#concepts).
 - Model: the provider's stored default model, unless its name is a transcription model. Then the first of these is used:
-  - the preset's chat model, when the preset has one (`Google Gemini`: `gemini-2.0-flash`; `SiliconFlow (China)`: `Qwen/Qwen2.5-7B-Instruct`);
+  - the preset's chat model, when the preset has one (`Google Gemini`: `gemini-2.5-flash`; `OpenAI`: `gpt-4o-mini`; `Groq`: `llama-3.1-8b-instant`; `Together AI`: `meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo`; `OpenRouter`: `google/gemini-2.5-flash`; `SiliconFlow (China)`: `Qwen/Qwen2.5-7B-Instruct`; `OpenCode Go`: `deepseek-v4.1-flash`);
   - a fallback chosen from the base URL: a URL containing `groq` gives `llama-3.1-8b-instant`; `together` gives `meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo`; `openrouter` gives `openai/gpt-4o-mini`; any other URL gives `gpt-4o-mini`.
 - An empty stored model uses the same rules.
 - The model name is stored with the summary.
@@ -422,7 +423,8 @@ Side effects: the summary record for the recording and user is created or replac
 
 ### Output read back
 
-- A Markdown code fence at the start and end of the reply is removed. The fence may be labelled `json`, `markdown`, `md`, or have no label.
+- Any `<think>...</think>` blocks from reasoning models and a Markdown code fence at the start and end of the reply are removed before parsing. The fence may be labelled `json`, `markdown`, `md`, or have no label.
+- OpenAI-compatible responses accept both plain string `content` and array-of-parts text blocks.
 - If the reply is a JSON object with a non-empty string `summary`:
   - `summary` is that string;
   - `keyPoints` and `actionItems` are taken from their arrays. Entries that are not strings, or are blank, are dropped.
@@ -533,8 +535,8 @@ Built-in summary prompts have fixed ids. Each is a template with one `{transcrip
 
 ## Title generation
 
-- Title styles have fixed ids: `default`, `meetings`, `lectures`, `phone-calls`, `audio-blog`, `idea-stormer`. The saved choice is the string setting `titleGenerationPrompt`, which is `null` by default and means `default`. An unknown id also means `default`.
-- The style sets the instruction for the title. For example, `lectures` asks for a subject-style title such as `Linear Algebra: Eigenvalues`, and `meetings` asks for the main topic or decision.
+- Title styles have fixed ids: `default`, `meetings`, `lectures`, `phone-calls`, `audio-blog`, `idea-stormer`. The saved choice in `titleGenerationPrompt` accepts either a structured config object `{ "selectedPrompt": "<id>", "customPrompts": [ { "id", "name", "prompt", "createdAt" } ] }` or a legacy string preset id. When `null` or unknown, `default` is used.
+- When a custom title prompt is selected, its `prompt` text is used (substituting `{transcription}` with the transcript excerpt when present). Built-in style ids use their fixed instruction text.
 - A title is generated from the first 2,000 characters of the transcript, followed by `...` when cut. It uses the enhancement provider and model (see [Which provider and model are used](#which-provider-and-model-are-used)), the output language setting, and temperature 0.7. The model is asked for a JSON object `{"title": "..."}` with one line under 60 characters.
 - Clean-up: a JSON reply contributes its `title` field. Otherwise the first non-blank line is used. Surrounding quotes and markdown emphasis characters are removed, a leading `Title:` label is removed, colons and semicolons (including full-width forms) are removed, and runs of spaces are collapsed. A title longer than 60 characters is cut to 57 characters plus `...`. A reply with no usable title saves nothing.
 - The title is saved as the recording's title, encrypted. When the user's `syncTitleToPlaud` setting is true and the recording came from Plaud, the title is also sent to Plaud (see `plaud.md`).
@@ -550,23 +552,25 @@ covers summaries and titles only.
 
 | Use | Temperature | Output budget | Timeout |
 | --- | --- | --- | --- |
-| Summary | 0.5 where supported | Up to 16,384 tokens or a quarter of the context | 300 s |
+| Summary | 0.5 where supported | Up to 16,384 tokens or a quarter of the context, clamped per provider and model | 300 s |
 | Notes for a transcript part | 0.5 where supported | 1,024 tokens | 300 s |
 | Title | 0.7 | 2,048 tokens | 60 s |
-| Provider test, chat probe | none set | 16 tokens (`max_tokens`) | 20 s |
+| Provider test, chat probe | none set | 256 tokens (clamped per provider and model) | 20 s |
 | Model listing | none | none | 10 s |
 
-- For OpenAI-compatible providers, the output budget is sent as `max_completion_tokens` when the model name starts with `gpt-5`, `o1`, `o3` or `o4` (case-insensitive). Otherwise it is sent as `max_tokens`.
-- Google Gemini uses `generationConfig.maxOutputTokens`.
+- For OpenAI-compatible providers, models whose bare id (after any vendor prefix such as `openai/`) matches `gpt-5*`, `o1`, `o1-*`, `o3`, `o3-*`, `o4`, or `o4-*` (case-insensitive) send `max_completion_tokens` and omit `temperature`. All other OpenAI-compatible models send `max_tokens`.
+- Output token budgets are clamped to safe per-provider ceilings (for example 4,096 for standard SiliconFlow, Ollama, and LM Studio models; 8,192 for `deepseek-chat`, Groq, Together AI, and uncatalogued models; 16,384 for models known to support it).
+- Google Gemini uses `generationConfig.maxOutputTokens` and ignores response parts marked `"thought": true`.
+- HTTP 401 and 403 upstream failures use the dedicated error code `AI_AUTH_FAILED`.
 - The reasoning-effort setting is sent only on the retry described in [Reasoning models](#reasoning-models).
 
 ---
 
 ## Native provider calls
 
-- **Google Gemini** uses the Generative Language API (`generateContent`) with the `x-goog-api-key` header. Chat messages become `contents`, system messages become `systemInstruction`, and the assistant role maps to `model`. Transcription sends the audio as base64 `inlineData`. The stored base URL is ignored.
+- **Google Gemini** uses the Generative Language API (`generateContent` and `interactions`) with the `x-goog-api-key` header. Chat messages become `contents`, system messages become `systemInstruction`, and the assistant role maps to `model`. A stored base URL is honored for public hosts in multi-user mode and for explicit local or private proxy URLs in desktop and single-user modes.
 - **ElevenLabs** is transcription-only. It cannot be the enhancement default, and it is skipped when a provider is chosen for summaries or titles.
-- **OpenRouter** transcribes through chat completions with the audio attached, not through `/audio/transcriptions`.
+- **OpenRouter** uses `/audio/transcriptions` for dedicated STT capabilities and `/chat/completions` with `input_audio` for audio-chat capabilities. Probes use the same adapters, including capabilities discovered in the current settings form before saving, and preserve the requested model ID.
 
 ---
 

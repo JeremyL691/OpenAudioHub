@@ -122,7 +122,7 @@ as sent, without a check.
 | `importPlaudContent` | boolean | `false` | |
 | `transcriptMode` | string | `"plaud_only"` | `plaud_only`, `keep_both` |
 | `preferredTranscriptSource` | string | `"plaud"` | `plaud` or `openaudiohub` |
-| `titleGenerationPrompt` | string or null | `null` | string or null. Stored encrypted |
+| `titleGenerationPrompt` | string, object, or null | `null` | string preset id, `{ selectedPrompt?, customPrompts? }` config object with string `id`, `name`, `prompt`, and `createdAt`, or null. Stored encrypted |
 | `summaryPrompt` | object or null | absent | object or null. An object may hold `selectedPrompt` (string) and `customPrompts` (array of objects with string `id`, `name`, `prompt` and `createdAt`). Other keys are kept. `null` removes the setting. Stored encrypted |
 | `marketingEmailConsent` | boolean | `false` | boolean. A non-boolean value is ignored without an error. Stored in the settings record |
 | `emailNotifications` | boolean | `false` | see "Notifications" |
@@ -140,7 +140,7 @@ as sent, without a check.
 Errors for the rules above are `400 INVALID_INPUT` with `details.field` set to the field:
 
 - a value outside the allowed set, or of the wrong JSON type;
-- `titleGenerationPrompt` or `barkPushUrl` that is not a string or null;
+- `titleGenerationPrompt` that is not a string, a valid prompt config object, or null, or `barkPushUrl` that is not a string or null;
 - `summaryPrompt` that is not null and fails the shape check (a plain string fails);
 - `aiOutputLanguage` that is not in the list above;
 - `diarizationSpeakerCount` outside 1 to 32.

@@ -1,5 +1,4 @@
 use std::path::Path;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use reqwest::{Client, Url, header};
@@ -10,14 +9,14 @@ use crate::ai::scheduler::{self, Priority, Response};
 use crate::ai::{self, AiError, Provider};
 
 pub(super) struct Uploaded {
-    cleanup: Option<(String, String)>,
+    cleanup: Option<(Client, String, String)>,
     pub uri: String,
 }
 
 impl Uploaded {
     pub async fn delete(mut self) {
-        if let Some((url, key)) = self.cleanup.clone() {
-            delete(url, key).await;
+        if let Some((http, url, key)) = self.cleanup.clone() {
+            delete(http, url, key).await;
             self.cleanup = None;
         }
     }
@@ -25,23 +24,12 @@ impl Uploaded {
 
 impl Drop for Uploaded {
     fn drop(&mut self) {
-        if let Some((url, key)) = self.cleanup.take()
+        if let Some((http, url, key)) = self.cleanup.take()
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
-            runtime.spawn(scheduler::audio_attempt(false, delete(url, key)));
+            runtime.spawn(scheduler::audio_attempt(false, delete(http, url, key)));
         }
     }
-}
-
-fn client() -> &'static Client {
-    static CLIENT: OnceLock<Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .expect("HTTP client with fixed settings builds")
-    })
 }
 
 async fn send(request: reqwest::RequestBuilder) -> Result<Response, AiError> {
@@ -52,10 +40,9 @@ async fn send(request: reqwest::RequestBuilder) -> Result<Response, AiError> {
     Ok(response)
 }
 
-async fn delete(url: String, key: String) {
+async fn delete(http: Client, url: String, key: String) {
     if let Err(error) = send(
-        client()
-            .delete(url)
+        http.delete(url)
             .header("x-goog-api-key", key)
             .timeout(Duration::from_secs(15)),
     )
@@ -106,14 +93,14 @@ pub(super) async fn upload(
     mime: &str,
     timeout: Duration,
 ) -> Result<Uploaded, AiError> {
-    let base = ai::gemini_base(&provider.base_url).ok_or_else(malformed)?;
+    let base = ai::gemini_base_url(&provider.base_url, provider.allow_local_base)?;
     let (start, resource_root) = endpoints(&base).ok_or_else(malformed)?;
+    let http = ai::gemini_client_for(start.as_str(), provider.allow_local_base).await?;
     let file_name = format!("files/oah-{:032x}", rand::random::<u128>());
     let resource = format!("{resource_root}{file_name}");
     let key = &provider.api_key;
     let response = send(
-        client()
-            .post(start.clone())
+        http.post(start.clone())
             .header("x-goog-api-key", key)
             .header("x-goog-upload-protocol", "resumable")
             .header("x-goog-upload-command", "start")
@@ -124,7 +111,7 @@ pub(super) async fn upload(
     )
     .await?;
     let mut uploaded = Uploaded {
-        cleanup: Some((resource.clone(), key.clone())),
+        cleanup: Some((http.clone(), resource.clone(), key.clone())),
         uri: String::new(),
     };
     let session = response
@@ -140,8 +127,7 @@ pub(super) async fn upload(
         retryable: false,
     })?;
     let value: Value = send(
-        client()
-            .post(session)
+        http.post(session)
             .header(header::CONTENT_LENGTH, size)
             .header("x-goog-upload-offset", "0")
             .header("x-goog-upload-command", "upload, finalize")
@@ -161,8 +147,7 @@ pub(super) async fn upload(
         file = tokio::time::timeout_at(deadline, async {
             tokio::time::sleep(Duration::from_secs(1)).await;
             send(
-                client()
-                    .get(&resource)
+                http.get(&resource)
                     .header("x-goog-api-key", key)
                     .timeout(timeout),
             )

@@ -73,16 +73,16 @@ Provider choice for `POST /api/recordings/{id}/transcribe`:
 
 The model is `model` from the body if given, else the provider's default model, else the preset's default model, else `whisper-1`.
 
-Each provider has one transcription style. The style comes from the provider name (its preset):
+The model capability selects the transcription style. Provider presets supply defaults when no capability is recorded:
 
 | Provider name | Style | Default base URL |
 | --- | --- | --- |
-| `OpenAI`, `Groq`, `Together AI`, `SiliconFlow (China)`, `LM Studio`, `Ollama`, `Custom` | whisper | preset URL, or the stored base URL |
-| `OpenRouter` | dedicated STT for recognized transcription models, chat otherwise | preset URL |
+| `OpenAI`, `Groq`, `Together AI`, `SiliconFlow (China)`, `Ollama`, `Custom` | whisper | preset URL, or the stored base URL |
+| `OpenRouter` | dedicated STT for STT capabilities, audio chat otherwise | preset URL |
 | `Google Gemini` | gemini | `https://generativelanguage.googleapis.com/v1beta`, or custom base URL |
 | `ElevenLabs` | elevenlabs | `https://api.elevenlabs.io/v1` |
 
-A provider name that is not a preset uses the whisper style. A stored base URL overrides the preset URL for the whisper, chat, and gemini styles. For ElevenLabs it must be an `http` or `https` URL without credentials in it. `OpenCode Go` is not a transcription provider and cannot be chosen for transcription.
+Custom providers default to the Whisper-style protocol unless an explicit capability overrides it. A stored base URL overrides the preset URL. For ElevenLabs it must be an `http` or `https` URL without credentials in it. `OpenCode Go` and `LM Studio` are chat-only and cannot be chosen for transcription.
 
 Settings that affect every run (from the user's settings):
 
@@ -95,9 +95,10 @@ Settings that affect every run (from the user's settings):
 
 Request, sent to `{baseUrl}/audio/transcriptions` as `multipart/form-data`, with `Authorization: Bearer <apiKey>`:
 
-- `file`: the recording audio. The filename is the recording title with an extension that matches the detected format (mp3, wav, m4a, and so on). The content type matches that format.
+- `file`: the recording audio. The filename is the sanitized recording title with an extension that matches the detected format (mp3, wav, m4a, and so on). The content type matches that format. For `Ollama`, audio is strictly guaranteed to be WAV (`audio/wav`): non-WAV or oversized inputs are converted to 16 kHz mono PCM WAV, failing with `TRANSCRIPTION_FAILED` on conversion failure or `FILE_TOO_LARGE` when the converted WAV exceeds the upload limit rather than falling back to MP3 or OGG.
 - `model`: the model chosen above.
-- `response_format`: `json` for OpenAI GPT transcription models, `verbose_json` for Whisper-style models. SiliconFlow sends only model and file. OpenRouter's dedicated STT route defaults to JSON for models not hosted by OpenAI.
+- `response_format`: sent when the model capability supports it. Timestamp-capable Whisper-style models use `verbose_json`; OpenAI GPT transcription and Mistral Voxtral models use `json`. SiliconFlow sends only model and file. OpenRouter's dedicated STT route uses `verbose_json` only for models with timestamp support.
+- `chunking_strategy`: `auto` is included for `diarize` models even when speaker diarization is off whenever audio exceeds 30 seconds or its duration is unknown.
 - `language`: only when a language hint is set.
 
 Response parsing:
@@ -105,6 +106,7 @@ Response parsing:
 - `verbose_json`: text is the `text` field; `detectedLanguage` is the `language` field, or `null` when absent.
 - `json`: text is the `text` field; `detectedLanguage` is `null`.
 - `diarized_json`: see Diarized output below.
+- For SenseVoice models, inline metadata tags such as `<|zh|>` and `<|NEUTRAL|>` are removed from the transcript text.
 
 Size handling. Before upload, audio larger than 24 MiB (the `WHISPER_MAX_BYTES` setting, which cannot exceed 25 MiB) is re-encoded to mono Opus in an Ogg container (content type `audio/ogg`), starting at 12 kbit/s (`WHISPER_COMPRESS_BITRATE_KBPS`). If the result is still over 25 MiB, the bitrate is halved and the encode repeated until it fits or reaches 6 kbit/s. If it still does not fit, the run fails with `TRANSCRIPTION_FAILED`. Audio at or under the limit is sent unchanged.
 
@@ -120,13 +122,13 @@ sends `response_format` = `diarized_json` and also `chunking_strategy` = `auto`:
 3. Each response's segments are merged into turns and labelled as described under Speaker labels. Part offsets are added to the timestamps.
 4. The parts are joined with a blank line. `detectedLanguage` is `null`.
 
-## Chat style (OpenRouter and OpenCode Go)
+## Chat style (OpenRouter)
 
-Request, sent as JSON to `{baseUrl}/chat/completions`:
+Request, sent as JSON to `{baseUrl}/chat/completions` with the requested transcription model id preserved directly:
 
 ```json
 {
-  "model": "google/gemini-2.5-flash-lite",
+  "model": "google/gemini-2.5-flash",
   "messages": [
     {
       "role": "user",
@@ -141,7 +143,7 @@ Request, sent as JSON to `{baseUrl}/chat/completions`:
 
 - The text instruction ends with `The audio language is <code>.` only when a language hint is set.
 - `format` is `mp3` or `wav`. Audio in any other format is first converted to mp3. If conversion fails, the run fails with a message that asks for mp3 or wav audio.
-- The response text is `choices[0].message.content`, trimmed. An empty or missing answer fails the run.
+- The response text is `choices[0].message.content`, trimmed. Responses ending with `finish_reason == "length"` fail with `AI_TRUNCATED_RESPONSE` (even when non-empty), low-effort retry errors propagate directly without turning into `AI_EMPTY_RESPONSE`, and an empty or missing answer fails the run.
 - `detectedLanguage` is the language hint, or `null`.
 
 ## OpenRouter dedicated STT
@@ -151,8 +153,12 @@ A model discovered in the dedicated STT catalog uses Bearer-authenticated JSON a
 ## Gemini style
 
 The model capability selects either `{baseUrl}/models/{model}:generateContent` or `{baseUrl}/interactions` on Google's API or the configured proxy. Small audio is sent inline. The MIME type is mapped from the audio content type (mp3, mp4, wav, ogg, opus, flac, aac, webm).
+Gemini Interactions sends `"store": false`. The configured proxy applies to both protocols; multi-user deployments validate and pin public DNS results, and Gemini requests do not follow redirects. Desktop and single-user deployments may explicitly use local or private proxies. The requested model is not silently replaced, and requests honor `WHISPER_REQUEST_TIMEOUT_MS`.
 
 - Audio that would exceed the 20 MiB inline request budget is streamed to the Gemini Files API, referenced by URI in the transcription request, and deleted afterward. A custom Gemini proxy must also expose the upload and file resource endpoints and return a same-origin upload session.
+- Parts marked `"thought": true` are filtered out of `generateContent` responses.
+- Interactions responses read both `speaker` and `speaker_label` annotations, render `Speaker N: text` lines when speaker diarization is enabled, and send normalized `language_codes`.
+- HTTP 401 and 403 responses fail fast with `AI_AUTH_FAILED`.
 - Unsupported audio types are refused.
 - A well-formed empty transcript represents no speech; an invalid response shape fails the run.
 - `detectedLanguage` is the language hint, or `null`.
@@ -166,7 +172,7 @@ Request: `multipart/form-data` to `{baseUrl}/speech-to-text` with header `xi-api
 - `timestamps_granularity`: `word`.
 - `tag_audio_events`: `false`.
 - `diarize`: `true` or `false`, from the diarization setting.
-- `language_code`: the language hint, when set. It must look like a language code (two or three letters, optional subtags).
+- `language_code`: the language hint, when set. Region or script subtags are stripped and the lowercase ISO-639-1 or ISO-639-3 primary subtag is sent (for example `en-US` becomes `en`).
 - `num_speakers`: the speaker count hint, only when diarization is on and a count is set. It must be 1 to 32.
 
 Limits:
@@ -190,7 +196,7 @@ Response parsing:
 - An empty result fails the run.
 - `detectedLanguage` is the `language_code` field, normalized, or `null`.
 
-The ElevenLabs preset has fixed audio models `scribe_v2` and `scribe_v1`. Its URL may be overridden only with an HTTP or HTTPS URL without embedded credentials. It is transcription-only and cannot be selected as the enhancement default.
+The ElevenLabs preset has fixed audio models `scribe_v2`, `scribe_v2_medical`, and `scribe_v1`. Its URL may be overridden only with an HTTP or HTTPS URL without embedded credentials. It is transcription-only and cannot be selected as the enhancement default.
 
 ## Starting a run
 
@@ -282,7 +288,7 @@ Side effects: the transcript of that source is removed. The recording's summary 
 
 ## Browser transcription
 
-The browser transcribes the audio on the user's device. The server never runs a provider for these, and it does not need an AI provider. The browser downloads the audio from `GET /api/recordings/{id}/audio`, runs a Whisper model locally (`whisper-base`, downloaded once from the Hugging Face hub), and posts the text here.
+The browser transcribes the audio on the user's device. The server never runs a provider for these, and it does not need an AI provider. The browser downloads the audio from `GET /api/recordings/{id}/audio` (falling back to `GET /api/recordings/{id}/audio?download=1` when native decoding fails, such as Ogg/Opus on Safari or WKWebView), normalizes any language hint to a two-letter ISO-639-1 code, runs a Whisper model locally (`whisper-base`, downloaded once from the Hugging Face hub), and posts the text here.
 
 ### POST /api/recordings/{id}/transcription/from-browser
 

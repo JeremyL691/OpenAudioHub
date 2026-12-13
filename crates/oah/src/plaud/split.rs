@@ -3,10 +3,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 use serde_json::Value;
-use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use super::api::{Client, Recording};
@@ -1320,30 +1318,14 @@ fn export_matches_format(format: &str, stored_ext: &str) -> bool {
     }
 }
 
-async fn unique_sibling_path(folder: &Path, stem: &str, ext: &str) -> PathBuf {
-    let mut n = 1usize;
-    loop {
-        let name = if n == 1 {
-            format!("{stem}.{ext}")
-        } else {
-            format!("{stem} ({n}).{ext}")
-        };
-        let candidate = folder.join(name);
-        if !tokio::fs::try_exists(&candidate).await.unwrap_or(false) {
-            return candidate;
-        }
-        n += 1;
-    }
-}
-
 struct VerifiedExport {
     anchor_id: String,
     orig_path: PathBuf,
     orig_enc_path: String,
     orig_sha256: Option<String>,
     orig_ext: String,
-    orig_len: u64,
-    orig_mtime: SystemTime,
+    orig_snapshot: crate::export::auto::FileSnapshot,
+    orig_file: std::fs::File,
 }
 
 struct PreparedExportConsolidation {
@@ -1351,6 +1333,7 @@ struct PreparedExportConsolidation {
     staged_sha256: Option<String>,
     folder: PathBuf,
     target_ext: String,
+    title_mode: String,
     /// Verified exports in priority order (preferred target first, then redundant exports to unlink).
     verified: Vec<VerifiedExport>,
 }
@@ -1372,103 +1355,6 @@ fn path_ext_lower(path: &Path) -> String {
         .to_ascii_lowercase()
 }
 
-async fn same_file_bytes(a: &Path, b: &Path) -> bool {
-    let (Ok(ma), Ok(mb)) = (tokio::fs::metadata(a).await, tokio::fs::metadata(b).await) else {
-        return false;
-    };
-    if !ma.is_file() || !mb.is_file() || ma.len() != mb.len() {
-        return false;
-    }
-    let (Ok(mut fa), Ok(mut fb)) = (
-        tokio::fs::File::open(a).await,
-        tokio::fs::File::open(b).await,
-    ) else {
-        return false;
-    };
-    let mut ba = vec![0u8; 64 * 1024];
-    let mut bb = vec![0u8; 64 * 1024];
-    loop {
-        let Ok(na) = fa.read(&mut ba).await else {
-            return false;
-        };
-        let Ok(nb) = fb.read(&mut bb).await else {
-            return false;
-        };
-        if na != nb || ba[..na] != bb[..nb] {
-            return false;
-        }
-        if na == 0 {
-            return true;
-        }
-    }
-}
-
-async fn export_path_claimed_by_other<'e, E>(
-    exec: E,
-    state: &AppState,
-    user_id: &str,
-    excluded_ids: &HashSet<&str>,
-    orig_path: &Path,
-) -> Result<bool, sqlx::Error>
-where
-    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
-{
-    #[derive(sqlx::FromRow)]
-    struct OtherPathRow {
-        id: String,
-        storage_type: String,
-        storage_path: String,
-        auto_export_path: Option<String>,
-        auto_export_target: Option<String>,
-    }
-
-    let rows: Vec<OtherPathRow> = sqlx::query_as(
-        "SELECT id, storage_type, storage_path, auto_export_path, auto_export_target \
-         FROM recordings WHERE user_id = ? AND deleted_at IS NULL",
-    )
-    .bind(user_id)
-    .fetch_all(exec)
-    .await?;
-
-    let orig_raw = orig_path.to_string_lossy();
-    let orig_norm = crate::local_folder::normalize_path(orig_path);
-    let matches_orig = |candidate: &str| {
-        !candidate.is_empty()
-            && (candidate == orig_raw
-                || crate::local_folder::normalize_path(Path::new(candidate)) == orig_norm)
-    };
-
-    for row in rows {
-        if excluded_ids.contains(row.id.as_str()) {
-            continue;
-        }
-        if matches_orig(&row.storage_path) {
-            return Ok(true);
-        }
-        if let Ok(Some(local)) = state
-            .storage
-            .local_path(&row.storage_type, &row.storage_path)
-            && matches_orig(&local.to_string_lossy())
-        {
-            return Ok(true);
-        }
-        for enc in [row.auto_export_path, row.auto_export_target]
-            .into_iter()
-            .flatten()
-        {
-            let plain = state
-                .config
-                .field_key
-                .decrypt(&enc)
-                .unwrap_or_else(|_| enc.clone());
-            if matches_orig(&plain) {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
 async fn verify_anchor_export(
     state: &AppState,
     user_id: &str,
@@ -1483,41 +1369,47 @@ async fn verify_anchor_export(
         return None;
     }
     let orig_path = PathBuf::from(&orig_str);
-    let meta = tokio::fs::metadata(&orig_path).await.ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    let orig_len = meta.len();
-    let orig_mtime = meta.modified().ok()?;
     if !crate::local_folder::is_in_folder(&orig_path, folder) {
         return None;
     }
-    if export_path_claimed_by_other(&state.db, state, user_id, excluded_ids, &orig_path)
-        .await
-        .unwrap_or(true)
-    {
-        return None;
-    }
 
-    // Require exact byte-for-byte proof before overwriting or unlinking any desktop auto-export:
-    // lossless copies compare directly against the stored audio; transcoded exports (e.g. .ogg ->
-    // .mp3) compare against the stored SHA-256 written by auto-export. Legacy transcoded exports
-    // without a stored digest are left untouched so user edits are never lost.
+    // Open with `O_NOFOLLOW` and verify exact byte identity outside the folder lock.
     let orig_ext = path_ext_lower(&orig_path);
     let anchor_ext = path_ext_lower(Path::new(&anchor.storage_path));
     let is_lossless_copy = orig_ext == anchor_ext
         || (matches!(orig_ext.as_str(), "ogg" | "opus")
             && matches!(anchor_ext.as_str(), "ogg" | "opus"));
-    if is_lossless_copy {
-        if !same_file_bytes(&orig_path, existing_audio_path).await {
-            return None;
-        }
-    } else {
-        let expected_sha = anchor.auto_export_sha256.as_deref()?;
-        let actual_sha = crate::export::auto::file_sha256(&orig_path).await?;
-        if actual_sha != expected_sha {
-            return None;
-        }
+    let expected_sha = anchor.auto_export_sha256.clone();
+    if !is_lossless_copy && expected_sha.is_none() {
+        return None;
+    }
+
+    let orig_path_bg = orig_path.clone();
+    let existing_audio_bg = existing_audio_path.to_path_buf();
+    let (orig_file, orig_snapshot) = tokio::task::spawn_blocking(move || {
+        let (mut file, before) = crate::export::auto::open_regular_nofollow(&orig_path_bg).ok()?;
+        let ok = if is_lossless_copy {
+            crate::export::auto::same_bytes_open_file(&mut file, &existing_audio_bg)
+        } else {
+            let expected = expected_sha.as_deref()?;
+            crate::export::auto::hash_open_file(&mut file)
+                .ok()
+                .as_deref()
+                == Some(expected)
+        };
+        let stable = crate::export::auto::file_snapshot_fd(&file).ok()? == before;
+        (ok && stable).then_some((file, before))
+    })
+    .await
+    .ok()
+    .flatten()?;
+
+    let claimed =
+        crate::export::auto::claimed_paths_except(&state.db, state, user_id, excluded_ids, None)
+            .await
+            .ok()?;
+    if claimed.contains_identity(&orig_path, orig_snapshot.identity) {
+        return None;
     }
 
     Some(VerifiedExport {
@@ -1526,8 +1418,8 @@ async fn verify_anchor_export(
         orig_enc_path: orig_enc.to_owned(),
         orig_sha256: anchor.auto_export_sha256.clone(),
         orig_ext,
-        orig_len,
-        orig_mtime,
+        orig_snapshot,
+        orig_file,
     })
 }
 
@@ -1554,13 +1446,16 @@ async fn prepare_desktop_export_consolidation(
     let excluded_ids: HashSet<&str> = anchor_inputs.iter().map(|(a, _)| a.id.as_str()).collect();
 
     let mut verified = Vec::new();
-    let mut seen_paths = HashSet::new();
+    let mut seen_keys = HashSet::new();
+    let mut seen_ids = HashSet::new();
     for &(anchor, audio_path) in anchor_inputs {
         if let Some(v) =
             verify_anchor_export(state, user_id, &folder, &excluded_ids, anchor, audio_path).await
         {
-            let norm = crate::local_folder::normalize_path(&v.orig_path);
-            if seen_paths.insert(norm) {
+            let key = crate::export::auto::canonical_target_key(&v.orig_path);
+            let is_new_key = seen_keys.insert(key);
+            let is_new_id = seen_ids.insert(v.orig_snapshot.identity);
+            if is_new_key && is_new_id {
                 verified.push(v);
             }
         }
@@ -1585,41 +1480,78 @@ async fn prepare_desktop_export_consolidation(
     });
 
     let format = export_format_of(&user_settings);
+    let title_mode = user_settings
+        .get("autoExportTitleMode")
+        .and_then(Value::as_str)
+        .unwrap_or("original")
+        .to_owned();
     let target_ext = export_ext_for(format, new_stored_ext);
-    let tmp = TempPath::new(folder.join(format!(".plaud-export-{}.partial", ids::token_hex(8))));
 
-    let ok = if export_matches_format(format, new_stored_ext) {
-        state
+    // Stage heavy transcode locally outside the export folder, then stream-copy into a short-lived
+    // temp file in `folder` while computing the SHA-256 of the actual bytes written to disk.
+    let (local_ready, _local_temp_guard) = if export_matches_format(format, new_stored_ext)
+        && let Ok(Some(local_src)) = state
             .storage
-            .get_file(new_storage.storage_type, &new_storage.key, tmp.path())
-            .await
-            .is_ok()
-    } else if let Ok(src) = state
-        .storage
-        .materialize(new_storage.storage_type, &new_storage.key)
-        .await
+            .local_path(new_storage.storage_type, &new_storage.key)
+        && crate::export::auto::open_regular_nofollow(&local_src).is_ok()
     {
-        match format {
-            "ogg" => media::to_ogg_opus(&state.config.ffmpeg, src.path(), tmp.path()).await,
-            _ => media::to_mp3(&state.config.ffmpeg, src.path(), tmp.path()).await,
-        }
+        (local_src, None)
     } else {
-        false
+        let Ok(local_dir) = crate::export::auto::local_temp_dir(state).await else {
+            return None;
+        };
+        let local_tmp =
+            TempPath::new(local_dir.join(format!("plaud-export-{}.partial", ids::token_hex(8))));
+        let ok = if export_matches_format(format, new_stored_ext) {
+            state
+                .storage
+                .get_file(new_storage.storage_type, &new_storage.key, local_tmp.path())
+                .await
+                .is_ok()
+        } else if let Ok(src) = state
+            .storage
+            .materialize(new_storage.storage_type, &new_storage.key)
+            .await
+        {
+            match format {
+                "ogg" => {
+                    media::to_ogg_opus(&state.config.ffmpeg, src.path(), local_tmp.path()).await
+                }
+                _ => media::to_mp3(&state.config.ffmpeg, src.path(), local_tmp.path()).await,
+            }
+        } else {
+            false
+        };
+        if !ok {
+            tracing::warn!(
+                export_path = %verified[0].orig_path.display(),
+                "staging updated desktop auto-export after split consolidation failed"
+            );
+            return None;
+        }
+        let path = local_tmp.path().to_path_buf();
+        (path, Some(local_tmp))
     };
-    if !ok {
-        tracing::warn!(
-            export_path = %verified[0].orig_path.display(),
-            "staging updated desktop auto-export after split consolidation failed"
-        );
-        return None;
-    }
 
-    let staged_sha256 = crate::export::auto::file_sha256(tmp.path()).await;
+    let tmp = TempPath::new(folder.join(format!(".plaud-export-{}.partial", ids::token_hex(8))));
+    let staged_sha256 = match crate::export::auto::copy_and_sha256(&local_ready, tmp.path()).await {
+        Ok(sha) => Some(sha),
+        Err(e) => {
+            tracing::warn!(
+                export_path = %verified[0].orig_path.display(),
+                error = %e,
+                "copying staged desktop auto-export into target folder failed"
+            );
+            return None;
+        }
+    };
+
     Some(PreparedExportConsolidation {
         staged: tmp,
         staged_sha256,
         folder,
         target_ext,
+        title_mode,
         verified,
     })
 }
@@ -2329,94 +2261,6 @@ pub(crate) async fn execute_consolidate(
             out
         };
 
-        // Re-verify export candidates inside the lock before touching disk.
-        let mut export_rename_plan: Option<(PathBuf, PathBuf)> = None;
-        let mut new_export_enc: Option<String> = None;
-        let mut new_export_sha256: Option<String> = None;
-        let mut created_sibling_export: Option<PathBuf> = None;
-        let mut paths_to_unlink_in_lock: Vec<PathBuf> = Vec::new();
-
-        if let Some(prep) = prepared_export.as_ref() {
-            let mut stable: Vec<&VerifiedExport> = Vec::new();
-            for cand in &prep.verified {
-                let Some(cur) = current_rows.get(&cand.anchor_id) else {
-                    continue;
-                };
-                if cur.auto_export_path.as_deref() != Some(cand.orig_enc_path.as_str())
-                    || cur.auto_export_sha256 != cand.orig_sha256
-                {
-                    continue;
-                }
-                if export_path_claimed_by_other(
-                    &mut *tx,
-                    state,
-                    user_id,
-                    &existing_anchor_ids,
-                    &cand.orig_path,
-                )
-                .await?
-                {
-                    continue;
-                }
-                if let Ok(meta) = tokio::fs::metadata(&cand.orig_path).await
-                    && meta.is_file()
-                    && meta.len() == cand.orig_len
-                    && meta.modified().ok() == Some(cand.orig_mtime)
-                {
-                    stable.push(cand);
-                }
-            }
-            if let Some(chosen) = stable.first() {
-                let dest_path = if chosen.orig_ext == prep.target_ext {
-                    chosen.orig_path.clone()
-                } else {
-                    let stem = chosen
-                        .orig_path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("recording");
-                    unique_sibling_path(&prep.folder, stem, &prep.target_ext).await
-                };
-                new_export_enc = Some(
-                    state
-                        .config
-                        .field_key
-                        .encrypt(&dest_path.to_string_lossy()),
-                );
-                new_export_sha256 = prep.staged_sha256.clone();
-                if dest_path != chosen.orig_path {
-                    created_sibling_export = Some(dest_path.clone());
-                    paths_to_unlink_in_lock.push(chosen.orig_path.clone());
-                }
-                for extra in &stable[1..] {
-                    if extra.orig_path != dest_path {
-                        paths_to_unlink_in_lock.push(extra.orig_path.clone());
-                    }
-                }
-                export_rename_plan = Some((prep.staged.path().to_path_buf(), dest_path));
-            }
-        }
-
-        let mut had_oah_in_tx = false;
-        for &pos in &existing_positions {
-            let ChainSegment::Existing(anchor) = &segs[pos] else {
-                unreachable!();
-            };
-            let has_work: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM transcriptions WHERE recording_id = ? AND user_id = ? AND source = 'openaudiohub') \
-                 OR EXISTS (SELECT 1 FROM jobs WHERE recording_id = ? AND user_id = ? AND kind IN ('transcribe', 'pipeline') AND state IN ('queued', 'running', 'done'))",
-            )
-            .bind(&anchor.id)
-            .bind(user_id)
-            .bind(&anchor.id)
-            .bind(user_id)
-            .fetch_one(&mut *tx)
-            .await?;
-            had_oah_in_tx |= has_work;
-        }
-        let had_oah_work = had_prior_oah_pre || had_oah_in_tx;
-
         let cur_survivor = &current_rows[&survivor.id];
         let new_start_time = merged_parts
             .first()
@@ -2459,6 +2303,279 @@ pub(crate) async fn execute_consolidate(
                 new_filename = state.config.field_key.encrypt(&plaud_name);
             }
         }
+
+        // Re-verify export candidates inside the lock before touching disk.
+        enum ExportPublishPlan {
+            OverwriteVerified {
+                src: PathBuf,
+                dest: PathBuf,
+                expected_snapshot: crate::export::auto::FileSnapshot,
+                orig_idx: usize,
+                folder: PathBuf,
+                target_stem: String,
+                target_ext: String,
+                avoid: HashSet<String>,
+            },
+            NewSibling {
+                src: PathBuf,
+                folder: PathBuf,
+                target_stem: String,
+                target_ext: String,
+                preferred: PathBuf,
+                avoid: HashSet<String>,
+            },
+        }
+        let mut export_publish_plan: Option<ExportPublishPlan> = None;
+        let mut new_export_enc: Option<String> = None;
+        let mut new_export_sha256: Option<String> = None;
+        let mut paths_to_unlink_in_lock: Vec<(PathBuf, crate::export::auto::FileSnapshot, usize)> =
+            Vec::new();
+
+        if let Some(prep) = prepared_export.as_ref() {
+            let claimed = crate::export::auto::claimed_paths_except_in(
+                &mut tx,
+                state,
+                user_id,
+                &existing_anchor_ids,
+                None,
+            )
+            .await
+            .map_err(|e| sqlx::Error::Io(std::io::Error::other(e)))?;
+
+            let mut stable: Vec<(usize, &VerifiedExport)> = Vec::new();
+            let mut still_tracked: Vec<&VerifiedExport> = Vec::new();
+            for (idx, cand) in prep.verified.iter().enumerate() {
+                let Some(cur) = current_rows.get(&cand.anchor_id) else {
+                    continue;
+                };
+                if cur.auto_export_path.as_deref() != Some(cand.orig_enc_path.as_str())
+                    || cur.auto_export_sha256 != cand.orig_sha256
+                {
+                    continue;
+                }
+                still_tracked.push(cand);
+                if claimed.contains_identity(&cand.orig_path, cand.orig_snapshot.identity) {
+                    continue;
+                }
+                if crate::export::auto::verified_file_unchanged(
+                    &cand.orig_path,
+                    &cand.orig_file,
+                    cand.orig_snapshot,
+                ) {
+                    stable.push((idx, cand));
+                }
+            }
+            if let Some(&(chosen_idx, chosen)) = stable.first() {
+                let chosen_row = &current_rows[&chosen.anchor_id];
+                let old_stem = chosen
+                    .orig_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("recording");
+                let old_day = local_day_key(chosen_row.start_time);
+                let old_title = state
+                    .config
+                    .field_key
+                    .decrypt(&chosen_row.filename)
+                    .unwrap_or_default();
+                let old_title_stem = crate::export::auto::strip_extension(
+                    &crate::export::auto::safe_name(&old_title, &chosen.anchor_id),
+                    &chosen.orig_ext,
+                );
+                let is_auto_name = old_day
+                    .as_deref()
+                    .is_some_and(|d| crate::export::auto::is_numbered(old_stem, d))
+                    || crate::export::auto::is_numbered(old_stem, &old_title_stem);
+
+                let new_title = state
+                    .config
+                    .field_key
+                    .decrypt(&new_filename)
+                    .unwrap_or_default();
+                let new_title_stem = crate::export::auto::strip_extension(
+                    &crate::export::auto::safe_name(&new_title, &survivor.id),
+                    &prep.target_ext,
+                );
+                let day_changed = old_day != leading_date_title;
+                let title_changed =
+                    if chosen_row.title_source == "date" && new_title_source == "date" {
+                        day_changed
+                    } else {
+                        !old_title_stem.eq_ignore_ascii_case(&new_title_stem)
+                            || chosen_row.title_source != new_title_source
+                    };
+                let canonical_stem_raw = match prep.title_mode.as_str() {
+                    "date" => leading_date_title.clone().unwrap_or_else(|| {
+                        crate::export::auto::safe_name(&new_title, &survivor.id)
+                    }),
+                    "ai" => {
+                        if new_title_source == "ai" {
+                            crate::export::auto::safe_name(&new_title, &survivor.id)
+                        } else {
+                            leading_date_title.clone().unwrap_or_else(|| {
+                                crate::export::auto::safe_name(&new_title, &survivor.id)
+                            })
+                        }
+                    }
+                    _ => crate::export::auto::safe_name(&new_title, &survivor.id),
+                };
+                let canonical_stem =
+                    crate::export::auto::strip_extension(&canonical_stem_raw, &prep.target_ext);
+
+                let identity_changed = match prep.title_mode.as_str() {
+                    "date" => day_changed,
+                    "ai" => day_changed || title_changed,
+                    _ => title_changed,
+                };
+                let needs_recompute = chosen.orig_ext != prep.target_ext
+                    || has_clash_number_suffix(old_stem)
+                    || (is_auto_name
+                        && identity_changed
+                        && !old_stem.eq_ignore_ascii_case(&canonical_stem));
+
+                let target_stem = if is_auto_name && identity_changed {
+                    canonical_stem.clone()
+                } else {
+                    crate::export::auto::strip_clash_number_suffix(old_stem).to_owned()
+                };
+
+                let dest_path = if !needs_recompute {
+                    chosen.orig_path.clone()
+                } else {
+                    let reclaimable: HashSet<String> = stable
+                        .iter()
+                        .map(|(_, v)| crate::export::auto::canonical_target_key(&v.orig_path))
+                        .collect();
+                    crate::export::auto::unique_path_avoiding(
+                        &prep.folder,
+                        &target_stem,
+                        &prep.target_ext,
+                        &claimed.keys,
+                        &reclaimable,
+                    )
+                    .await
+                };
+                new_export_enc = Some(
+                    state
+                        .config
+                        .field_key
+                        .encrypt(&dest_path.to_string_lossy()),
+                );
+                new_export_sha256 = prep.staged_sha256.clone();
+
+                let overwriting_verified = stable.iter().find(|(_, v)| {
+                    crate::export::auto::same_file_identity_or_key(&v.orig_path, &dest_path)
+                });
+                for &(item_idx, verified_item) in &stable {
+                    if !crate::export::auto::same_file_identity_or_key(
+                        &verified_item.orig_path,
+                        &dest_path,
+                    ) {
+                        paths_to_unlink_in_lock.push((
+                            verified_item.orig_path.clone(),
+                            verified_item.orig_snapshot,
+                            item_idx,
+                        ));
+                    }
+                }
+                let _ = chosen_idx;
+                export_publish_plan = Some(if let Some(&(ov_idx, ov)) = overwriting_verified {
+                    ExportPublishPlan::OverwriteVerified {
+                        src: prep.staged.path().to_path_buf(),
+                        dest: ov.orig_path.clone(),
+                        expected_snapshot: ov.orig_snapshot,
+                        orig_idx: ov_idx,
+                        folder: prep.folder.clone(),
+                        target_stem,
+                        target_ext: prep.target_ext.clone(),
+                        avoid: claimed.keys,
+                    }
+                } else {
+                    ExportPublishPlan::NewSibling {
+                        src: prep.staged.path().to_path_buf(),
+                        folder: prep.folder.clone(),
+                        target_stem,
+                        target_ext: prep.target_ext.clone(),
+                        preferred: dest_path,
+                        avoid: claimed.keys,
+                    }
+                });
+            } else if let Some(tracked) = still_tracked.first() {
+                // Every prior export was edited in place or became shared after verification:
+                // keep the modified files untouched and publish under a fresh non-clashing name.
+                let new_title = state
+                    .config
+                    .field_key
+                    .decrypt(&new_filename)
+                    .unwrap_or_default();
+                let canonical_stem_raw = match prep.title_mode.as_str() {
+                    "date" => leading_date_title.clone().unwrap_or_else(|| {
+                        crate::export::auto::safe_name(&new_title, &survivor.id)
+                    }),
+                    "ai" => {
+                        if new_title_source == "ai" {
+                            crate::export::auto::safe_name(&new_title, &survivor.id)
+                        } else {
+                            leading_date_title.clone().unwrap_or_else(|| {
+                                crate::export::auto::safe_name(&new_title, &survivor.id)
+                            })
+                        }
+                    }
+                    _ => crate::export::auto::safe_name(&new_title, &survivor.id),
+                };
+                let target_stem =
+                    crate::export::auto::strip_extension(&canonical_stem_raw, &prep.target_ext);
+                let mut avoid = claimed.keys;
+                for item in &still_tracked {
+                    avoid.insert(crate::export::auto::canonical_target_key(&item.orig_path));
+                }
+                let _ = tracked;
+                let empty = HashSet::new();
+                let dest_path = crate::export::auto::unique_path_avoiding(
+                    &prep.folder,
+                    &target_stem,
+                    &prep.target_ext,
+                    &avoid,
+                    &empty,
+                )
+                .await;
+                new_export_enc = Some(
+                    state
+                        .config
+                        .field_key
+                        .encrypt(&dest_path.to_string_lossy()),
+                );
+                new_export_sha256 = prep.staged_sha256.clone();
+                export_publish_plan = Some(ExportPublishPlan::NewSibling {
+                    src: prep.staged.path().to_path_buf(),
+                    folder: prep.folder.clone(),
+                    target_stem,
+                    target_ext: prep.target_ext.clone(),
+                    preferred: dest_path,
+                    avoid,
+                });
+            }
+        }
+
+        let mut had_oah_in_tx = false;
+        for &pos in &existing_positions {
+            let ChainSegment::Existing(anchor) = &segs[pos] else {
+                unreachable!();
+            };
+            let has_work: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM transcriptions WHERE recording_id = ? AND user_id = ? AND source = 'openaudiohub') \
+                 OR EXISTS (SELECT 1 FROM jobs WHERE recording_id = ? AND user_id = ? AND kind IN ('transcribe', 'pipeline') AND state IN ('queued', 'running', 'done'))",
+            )
+            .bind(&anchor.id)
+            .bind(user_id)
+            .bind(&anchor.id)
+            .bind(user_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            had_oah_in_tx |= has_work;
+        }
+        let had_oah_work = had_prior_oah_pre || had_oah_in_tx;
 
         let merged_starred = cur_survivor.starred_at.or_else(|| {
             absorbed_anchors
@@ -2727,8 +2844,7 @@ pub(crate) async fn execute_consolidate(
              duration = ?, start_time = ?, end_time = ?, filesize = ?, file_md5 = ?, \
              storage_type = ?, storage_path = ?, downloaded_at = ?, waveform_peaks = ?, \
              starred_at = ?, auto_export_eligible = ?, \
-             auto_export_path = COALESCE(?, auto_export_path), \
-             auto_export_sha256 = COALESCE(?, auto_export_sha256), auto_export_target = NULL, \
+             auto_export_path = ?, auto_export_sha256 = ?, auto_export_target = NULL, \
              auto_export_attempts = 0, updated_at = ? \
              WHERE id = ? AND user_id = ? AND deleted_at IS NULL",
         )
@@ -2782,35 +2898,6 @@ pub(crate) async fn execute_consolidate(
             .collect();
         clear_settle_ids_in(&mut *tx, user_id, &settle_ids, now).await?;
 
-        // Rename staged desktop export only after every SQL mutation in the transaction succeeded.
-        if let Some((src, dest)) = export_rename_plan {
-            if let Err(e) = tokio::fs::rename(&src, &dest).await {
-                tracing::warn!(
-                    recording = %survivor.id,
-                    error = %e,
-                    "atomic replacement of desktop auto-export failed; rolling back split consolidation"
-                );
-                tx.rollback().await?;
-                return Err(sqlx::Error::Io(e));
-            }
-            if let Some(prep) = prepared_export.as_mut() {
-                prep.staged.disarm();
-            }
-        }
-
-        if let Err(e) = tx.commit().await {
-            if let Some(sibling) = created_sibling_export {
-                let _ = tokio::fs::remove_file(sibling).await;
-            }
-            return Err(e);
-        }
-
-        // Unlink obsolete/duplicate export paths before releasing `local_folder::lock()` so a
-        // watcher sharing `autoExportFolder == localStorageFolder` cannot import them as duplicates.
-        for old_export in paths_to_unlink_in_lock {
-            let _ = tokio::fs::remove_file(old_export).await;
-        }
-
         let old_storage_objects: Vec<(String, String)> = existing_positions
             .iter()
             .map(|&pos| match &segs[pos] {
@@ -2819,11 +2906,252 @@ pub(crate) async fn execute_consolidate(
             })
             .collect();
 
-        Ok(CommitAction::Committed {
-            had_oah_work,
-            superseded_pipeline_ids,
-            old_storage_objects,
-        })
+        // Run export publish, SQLite COMMIT, and rollback/cleanup in a detached task so an outer
+        // sync deadline cannot cancel the future mid-publish before COMMIT or rollback completes.
+        let commit_state = state.clone();
+        let commit_survivor_id = survivor.id.clone();
+        let commit_user_id = user_id.to_owned();
+        let commit_prepared = prepared_export.take();
+        let commit_task = tokio::spawn(async move {
+            let _folder_guard = _folder_guard;
+            let mut prepared_export = commit_prepared;
+            let mut created_sibling_export: Option<PathBuf> = None;
+            let mut overwritten_backup: Option<(
+                PathBuf,
+                PathBuf,
+                Option<crate::export::auto::FileSnapshot>,
+            )> = None;
+            let mut final_published_dest: Option<PathBuf> = None;
+
+            if let Some(plan) = export_publish_plan {
+                match plan {
+                    ExportPublishPlan::OverwriteVerified {
+                        src,
+                        dest,
+                        expected_snapshot,
+                        orig_idx,
+                        folder,
+                        target_stem,
+                        target_ext,
+                        mut avoid,
+                    } => {
+                        let still_unchanged = prepared_export.as_ref().is_some_and(|prep| {
+                            crate::export::auto::verified_file_unchanged(
+                                &dest,
+                                &prep.verified[orig_idx].orig_file,
+                                expected_snapshot,
+                            )
+                        });
+                        if !still_unchanged {
+                            // Original export changed in place right before replacement: leave it
+                            // untouched and publish under a fresh non-clashing filename instead.
+                            avoid.insert(crate::export::auto::canonical_target_key(&dest));
+                            let actual_dest = match crate::export::auto::publish_unique_no_overwrite(
+                                &src,
+                                &folder,
+                                &target_stem,
+                                &target_ext,
+                                None,
+                                &avoid,
+                            )
+                            .await
+                            {
+                                Ok(dest) => dest,
+                                Err(e) => {
+                                    tx.rollback().await?;
+                                    return Err(sqlx::Error::Io(e));
+                                }
+                            };
+                            if let Some(prep) = prepared_export.as_mut() {
+                                prep.staged.disarm();
+                            }
+                            let actual_enc = commit_state
+                                .config
+                                .field_key
+                                .encrypt(&actual_dest.to_string_lossy());
+                            if let Err(e) = sqlx::query(
+                                "UPDATE recordings SET auto_export_path = ? WHERE id = ? AND user_id = ?",
+                            )
+                            .bind(&actual_enc)
+                            .bind(&commit_survivor_id)
+                            .bind(&commit_user_id)
+                            .execute(&mut *tx)
+                            .await
+                            {
+                                let _ = tokio::fs::remove_file(&actual_dest).await;
+                                let _ = tx.rollback().await;
+                                return Err(e);
+                            }
+                            created_sibling_export = Some(actual_dest.clone());
+                            final_published_dest = Some(actual_dest);
+                        } else {
+                            let backup = folder.join(format!(
+                                ".plaud-backup-{}.partial",
+                                ids::token_hex(8)
+                            ));
+                            if let Err(e) = tokio::fs::rename(&dest, &backup).await {
+                                tx.rollback().await?;
+                                return Err(sqlx::Error::Io(e));
+                            }
+                            if let Err(e) =
+                                crate::export::auto::publish_no_overwrite(&src, &dest).await
+                            {
+                                if let Err(re) = crate::export::auto::restore_backup_no_overwrite(
+                                    &backup, &dest,
+                                )
+                                .await
+                                {
+                                    tracing::warn!(
+                                        backup = %backup.display(),
+                                        target = %dest.display(),
+                                        error = %re,
+                                        "could not restore consolidation export backup without overwriting"
+                                    );
+                                }
+                                tracing::warn!(
+                                    recording = %commit_survivor_id,
+                                    error = %e,
+                                    "atomic replacement of desktop auto-export failed; rolling back split consolidation"
+                                );
+                                tx.rollback().await?;
+                                return Err(sqlx::Error::Io(e));
+                            }
+                            crate::export::auto::clear_hidden_flag(&dest);
+                            let published_snap = crate::export::auto::file_snapshot_nofollow(&dest);
+                            if let Some(prep) = prepared_export.as_mut() {
+                                prep.staged.disarm();
+                            }
+                            overwritten_backup = Some((backup, dest.clone(), published_snap));
+                            final_published_dest = Some(dest);
+                        }
+                    }
+                    ExportPublishPlan::NewSibling {
+                        src,
+                        folder,
+                        target_stem,
+                        target_ext,
+                        preferred,
+                        avoid,
+                    } => {
+                        let actual_dest = match crate::export::auto::publish_unique_no_overwrite(
+                            &src,
+                            &folder,
+                            &target_stem,
+                            &target_ext,
+                            Some(&preferred),
+                            &avoid,
+                        )
+                        .await
+                        {
+                            Ok(dest) => dest,
+                            Err(e) => {
+                                tracing::warn!(
+                                    recording = %commit_survivor_id,
+                                    error = %e,
+                                    "publishing desktop auto-export sibling failed; rolling back split consolidation"
+                                );
+                                tx.rollback().await?;
+                                return Err(sqlx::Error::Io(e));
+                            }
+                        };
+                        if let Some(prep) = prepared_export.as_mut() {
+                            prep.staged.disarm();
+                        }
+                        if !crate::export::auto::same_file_identity_or_key(&actual_dest, &preferred)
+                        {
+                            let actual_enc = commit_state
+                                .config
+                                .field_key
+                                .encrypt(&actual_dest.to_string_lossy());
+                            if let Err(e) = sqlx::query(
+                                "UPDATE recordings SET auto_export_path = ? WHERE id = ? AND user_id = ?",
+                            )
+                            .bind(&actual_enc)
+                            .bind(&commit_survivor_id)
+                            .bind(&commit_user_id)
+                            .execute(&mut *tx)
+                            .await
+                            {
+                                let _ = tokio::fs::remove_file(&actual_dest).await;
+                                let _ = tx.rollback().await;
+                                return Err(e);
+                            }
+                        }
+                        created_sibling_export = Some(actual_dest.clone());
+                        final_published_dest = Some(actual_dest);
+                    }
+                }
+            }
+
+            if let Err(e) = tx.commit().await {
+                if let Some((backup, dest, published_snap)) = overwritten_backup {
+                    if published_snap.is_some()
+                        && crate::export::auto::file_snapshot_nofollow(&dest) == published_snap
+                    {
+                        let _ = tokio::fs::remove_file(&dest).await;
+                    }
+                    if let Err(re) =
+                        crate::export::auto::restore_backup_no_overwrite(&backup, &dest).await
+                    {
+                        tracing::warn!(
+                            backup = %backup.display(),
+                            target = %dest.display(),
+                            error = %re,
+                            "could not restore consolidation export backup after commit failure without overwriting"
+                        );
+                    }
+                } else if let Some(sibling) = created_sibling_export {
+                    let _ = tokio::fs::remove_file(sibling).await;
+                }
+                return Err(e);
+            }
+
+            if let Some((backup, _, _)) = overwritten_backup {
+                let _ = tokio::fs::remove_file(&backup).await;
+            }
+
+            // Unlink obsolete/duplicate export paths before releasing `local_folder::lock()` so a
+            // watcher sharing `autoExportFolder == localStorageFolder` cannot import them as duplicates.
+            for (old_export, old_snap, orig_idx) in paths_to_unlink_in_lock {
+                let is_final = final_published_dest.as_deref().is_some_and(|dest| {
+                    crate::export::auto::same_file_identity_or_key(&old_export, dest)
+                });
+                let still_unchanged = prepared_export.as_ref().is_some_and(|prep| {
+                    crate::export::auto::verified_file_unchanged(
+                        &old_export,
+                        &prep.verified[orig_idx].orig_file,
+                        old_snap,
+                    )
+                });
+                if !is_final && still_unchanged {
+                    let _ = tokio::fs::remove_file(old_export).await;
+                }
+            }
+
+            drop(prepared_export);
+            drop(_folder_guard);
+
+            for (kind, path) in old_storage_objects {
+                if let Err(e) = commit_state.storage.delete(&kind, &path).await {
+                    tracing::warn!(recording = %commit_survivor_id, error = %e, "deleting superseded split audio failed");
+                }
+            }
+            for job_id in superseded_pipeline_ids {
+                let _ = tokio::fs::remove_dir_all(
+                    commit_state.config.storage_root.join(".pipeline").join(job_id),
+                )
+                .await;
+            }
+
+            Ok::<CommitAction, sqlx::Error>(CommitAction::Committed {
+                had_oah_work,
+                superseded_pipeline_ids: Vec::new(),
+                old_storage_objects: Vec::new(),
+            })
+        });
+        commit_task
+            .await
+            .map_err(|e| sqlx::Error::Io(std::io::Error::other(e.to_string())))?
     }
     .await;
 
@@ -3589,10 +3917,11 @@ mod tests {
         let p1_bytes = tokio::fs::read(&p1_stored).await.unwrap();
         let p2_bytes = tokio::fs::read(&p2_stored).await.unwrap();
 
-        // Simulate out-of-order upload: Part 2 arrived first -> exported as `2026-11-24.ogg`;
-        // Part 1 arrived 10 min later -> exported as `2026-11-24 (2).ogg`.
-        let p2_export = shared_dir.join("2026-11-24.ogg");
-        let p1_export = shared_dir.join("2026-11-24 (2).ogg");
+        // Simulate out-of-order upload: Part 2 arrived first -> exported as `<day>.ogg`;
+        // Part 1 arrived 10 min later -> exported as `<day> (2).ogg`.
+        let day_label = local_day_key(BASE_START).unwrap();
+        let p2_export = shared_dir.join(format!("{day_label}.ogg"));
+        let p1_export = shared_dir.join(format!("{day_label} (2).ogg"));
         tokio::fs::write(&p2_export, &p2_bytes).await.unwrap();
         tokio::fs::write(&p1_export, &p1_bytes).await.unwrap();
 
@@ -3621,7 +3950,7 @@ mod tests {
 
         let enc_p1_exp = state.config.field_key.encrypt(&p1_export.to_string_lossy());
         let enc_p2_exp = state.config.field_key.encrypt(&p2_export.to_string_lossy());
-        let enc_date = state.config.field_key.encrypt("2026-11-24");
+        let enc_date = state.config.field_key.encrypt(&day_label);
 
         sqlx::query(
             "INSERT INTO recordings (id, user_id, device_sn, plaud_file_id, filename, duration, start_time, end_time, \
@@ -4655,5 +4984,438 @@ mod tests {
             "user-edited transcoded MP3 must NOT be deleted"
         );
         assert_eq!(tokio::fs::read(&exp2).await.unwrap(), edited_bytes);
+    }
+
+    #[tokio::test]
+    async fn late_prepend_recomputes_date_filename_and_drops_clash_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let export_dir = dir.path().join("exports");
+        tokio::fs::create_dir_all(&export_dir).await.unwrap();
+        let mut cfg = crate::Config::for_tests(dir.path());
+        cfg.desktop = Some(crate::config::Desktop {
+            launch_secret: "0123456789abcdef0123456789abcdef-launch".into(),
+            user_id: None,
+        });
+
+        let user_dir = cfg.storage_root.join("u1");
+        tokio::fs::create_dir_all(&user_dir).await.unwrap();
+        let tail_ogg = user_dir.join("f_tail.ogg");
+        let head_ogg = dir.path().join("head.ogg");
+        for (out, freq) in [(&tail_ogg, 440u32), (&head_ogg, 880u32)] {
+            let mut cmd = tokio::process::Command::new(&cfg.ffmpeg);
+            cmd.args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("sine=frequency={freq}:duration=1"),
+                "-c:a",
+                "libopus",
+                "-f",
+                "ogg",
+            ])
+            .arg(out);
+            assert!(media::run(&mut cmd).await);
+        }
+
+        // Tail started on local day D+1 and was exported with a `(2)` collision suffix.
+        let head_start = BASE_START;
+        let tail_start = BASE_START + 24 * 3_600 * 1000;
+        let head_day = local_day_key(head_start).unwrap();
+        let tail_day = local_day_key(tail_start).unwrap();
+        assert_ne!(head_day, tail_day);
+
+        let old_export = export_dir.join(format!("{tail_day} (2).mp3"));
+        assert!(media::to_mp3(&cfg.ffmpeg, &tail_ogg, &old_export).await);
+        let old_sha = crate::export::auto::file_sha256(&old_export).await.unwrap();
+
+        let state = AppState::new(cfg, crate::db::open_memory().await.unwrap());
+        let now = now_ms();
+        sqlx::query("INSERT INTO users (id, email, created_at, updated_at) VALUES ('u1', 'u1@example.test', ?, ?)")
+            .bind(now)
+            .bind(now)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO user_settings (user_id, data, updated_at) VALUES ('u1', ?, ?)")
+            .bind(
+                serde_json::json!({
+                    "autoExport": true,
+                    "autoExportFolder": export_dir.to_string_lossy(),
+                    "autoExportFormat": "original",
+                    "autoExportTitleMode": "date",
+                })
+                .to_string(),
+            )
+            .bind(now)
+            .execute(&state.db)
+            .await
+            .unwrap();
+
+        let tail_len = tokio::fs::metadata(&tail_ogg).await.unwrap().len() as i64;
+        let enc_old = state
+            .config
+            .field_key
+            .encrypt(&old_export.to_string_lossy());
+        let enc_tail_title = state.config.field_key.encrypt(&tail_day);
+        sqlx::query(
+            "INSERT INTO recordings (id, user_id, device_sn, plaud_file_id, filename, duration, start_time, end_time, \
+             filesize, file_md5, storage_type, storage_path, auto_export_path, auto_export_sha256, auto_export_eligible, \
+             plaud_version, is_trash, created_at, updated_at, title_source) \
+             VALUES ('rec-tail', 'u1', 'SN1', 'f_tail', ?, ?, ?, ?, ?, 'mt', 'local', 'u1/f_tail.ogg', ?, ?, 1, '1', 0, ?, ?, 'date')",
+        )
+        .bind(&enc_tail_title)
+        .bind(TWO_HOURS)
+        .bind(tail_start)
+        .bind(tail_start + TWO_HOURS)
+        .bind(tail_len)
+        .bind(&enc_old)
+        .bind(&old_sha)
+        .bind(now)
+        .bind(now)
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+        let head_bytes = tokio::fs::read(&head_ogg).await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let dl_url = format!("{base}/dl/head");
+        let app = axum::Router::new()
+            .route(
+                "/file/temp-url/f_head",
+                axum::routing::get({
+                    let dl_url = dl_url.clone();
+                    move || async move {
+                        axum::Json(serde_json::json!({ "status": 0, "temp_url": dl_url }))
+                    }
+                }),
+            )
+            .route(
+                "/dl/head",
+                axum::routing::get({
+                    let bytes = head_bytes.clone();
+                    move || async move { bytes }
+                }),
+            );
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut tail_anchor = anchor("rec-tail", "f_tail", "SN1", tail_start, TWO_HOURS);
+        tail_anchor.storage_path = "u1/f_tail.ogg".into();
+        tail_anchor.auto_export_path = Some(enc_old);
+        tail_anchor.auto_export_sha256 = Some(old_sha);
+
+        let head_rec = rec("f_head", Some("SN1"), head_start, FIVE_HOURS);
+        let segs = vec![
+            ChainSegment::New(head_rec),
+            ChainSegment::Existing(tail_anchor),
+        ];
+
+        let client = Client::new(&base, "tok");
+        execute_consolidate(&state, "u1", &client, &segs)
+            .await
+            .unwrap();
+
+        let expected_dest = export_dir.join(format!("{head_day}.ogg"));
+        assert!(
+            expected_dest.exists(),
+            "expected recomputed canonical export {}",
+            expected_dest.display()
+        );
+        #[cfg(target_os = "macos")]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            let cpath = CString::new(expected_dest.as_os_str().as_bytes()).unwrap();
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::stat(cpath.as_ptr(), &mut st) }, 0);
+            assert_eq!(
+                st.st_flags & libc::UF_HIDDEN,
+                0,
+                "recomputed consolidated export must not have UF_HIDDEN set"
+            );
+        }
+        assert!(
+            !old_export.exists(),
+            "stale shifted export {} must be removed",
+            old_export.display()
+        );
+        let db_path: Option<String> =
+            sqlx::query_scalar("SELECT auto_export_path FROM recordings WHERE id = 'rec-tail'")
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+        assert_eq!(
+            state
+                .config
+                .field_key
+                .decrypt(db_path.as_deref().unwrap())
+                .unwrap(),
+            expected_dest.to_string_lossy()
+        );
+    }
+
+    #[tokio::test]
+    async fn skipped_consolidation_export_clears_stale_path_for_reexport() {
+        let dir = tempfile::tempdir().unwrap();
+        let export_dir = dir.path().join("exports");
+        tokio::fs::create_dir_all(&export_dir).await.unwrap();
+        let mut cfg = crate::Config::for_tests(dir.path());
+        cfg.desktop = Some(crate::config::Desktop {
+            launch_secret: "0123456789abcdef0123456789abcdef-launch".into(),
+            user_id: None,
+        });
+
+        let user_dir = cfg.storage_root.join("u1");
+        tokio::fs::create_dir_all(&user_dir).await.unwrap();
+        let p1_ogg = user_dir.join("f_p1.ogg");
+        let p2_ogg = user_dir.join("f_p2.ogg");
+        for (out, freq) in [(&p1_ogg, 440u32), (&p2_ogg, 660u32)] {
+            let mut cmd = tokio::process::Command::new(&cfg.ffmpeg);
+            cmd.args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("sine=frequency={freq}:duration=1"),
+                "-c:a",
+                "libopus",
+                "-f",
+                "ogg",
+            ])
+            .arg(out);
+            assert!(media::run(&mut cmd).await);
+        }
+
+        // Write modified/unverified bytes at p1's old export path so consolidation skips overwriting it.
+        let unverified = export_dir.join("2026-11-25.ogg");
+        tokio::fs::write(&unverified, b"modified-by-user")
+            .await
+            .unwrap();
+
+        let state = AppState::new(cfg, crate::db::open_memory().await.unwrap());
+        let now = now_ms();
+        sqlx::query("INSERT INTO users (id, email, created_at, updated_at) VALUES ('u1', 'u1@example.test', ?, ?)")
+            .bind(now)
+            .bind(now)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO user_settings (user_id, data, updated_at) VALUES ('u1', ?, ?)")
+            .bind(
+                serde_json::json!({
+                    "autoExport": true,
+                    "autoExportFolder": export_dir.to_string_lossy(),
+                    "autoExportFormat": "original",
+                })
+                .to_string(),
+            )
+            .bind(now)
+            .execute(&state.db)
+            .await
+            .unwrap();
+
+        let enc_unverified = state
+            .config
+            .field_key
+            .encrypt(&unverified.to_string_lossy());
+        let p1_len = tokio::fs::metadata(&p1_ogg).await.unwrap().len() as i64;
+        let p2_len = tokio::fs::metadata(&p2_ogg).await.unwrap().len() as i64;
+        sqlx::query(
+            "INSERT INTO recordings (id, user_id, device_sn, plaud_file_id, filename, duration, start_time, end_time, \
+             filesize, file_md5, storage_type, storage_path, auto_export_path, auto_export_eligible, plaud_version, is_trash, created_at, updated_at, title_source) \
+             VALUES ('rec-1', 'u1', 'SN1', 'f_p1', 't', ?, ?, ?, ?, 'm1', 'local', 'u1/f_p1.ogg', ?, 1, '1', 0, ?, ?, 'date'), \
+                    ('rec-2', 'u1', 'SN1', 'f_p2', 't', ?, ?, ?, ?, 'm2', 'local', 'u1/f_p2.ogg', NULL, 1, '2', 0, ?, ?, 'date')",
+        )
+        .bind(FIVE_HOURS)
+        .bind(BASE_START)
+        .bind(BASE_START + FIVE_HOURS)
+        .bind(p1_len)
+        .bind(&enc_unverified)
+        .bind(now)
+        .bind(now)
+        .bind(TWO_HOURS)
+        .bind(BASE_START + FIVE_HOURS + 1_000)
+        .bind(BASE_START + FIVE_HOURS + 1_000 + TWO_HOURS)
+        .bind(p2_len)
+        .bind(now)
+        .bind(now)
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+        let open_tails = load_open_tail_anchors(&state, "u1").await.unwrap();
+        let all_anchors = load_candidate_anchors(&state, "u1", open_tails, &[])
+            .await
+            .unwrap();
+        let plans = plan_chains(&all_anchors, vec![]);
+        let ChainPlan::Consolidate(segs) = &plans[0] else {
+            panic!("expected Consolidate");
+        };
+        let client = Client::new("http://127.0.0.1:1", "unused");
+        execute_consolidate(&state, "u1", &client, segs)
+            .await
+            .unwrap();
+
+        // Unverified user file stays untouched on disk, while survivor row is cleared so
+        // background auto-export writes the full merged audio to a fresh free filename.
+        assert_eq!(
+            tokio::fs::read(&unverified).await.unwrap(),
+            b"modified-by-user"
+        );
+        let (exp_path, exp_sha, attempts): (Option<String>, Option<String>, i64) = sqlx::query_as(
+            "SELECT auto_export_path, auto_export_sha256, auto_export_attempts FROM recordings WHERE id = 'rec-1'",
+        )
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert!(exp_path.is_none(), "stale auto_export_path must be cleared");
+        assert!(
+            exp_sha.is_none(),
+            "stale auto_export_sha256 must be cleared"
+        );
+        assert_eq!(attempts, 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn consolidation_preserves_file_when_export_folder_is_symlink_alias() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let real_export = dir.path().join("real-exports");
+        let alias_export = dir.path().join("alias-exports");
+        tokio::fs::create_dir_all(&real_export).await.unwrap();
+        symlink(&real_export, &alias_export).unwrap();
+
+        let mut cfg = crate::Config::for_tests(dir.path());
+        cfg.desktop = Some(crate::config::Desktop {
+            launch_secret: "0123456789abcdef0123456789abcdef-launch".into(),
+            user_id: None,
+        });
+
+        let user_dir = cfg.storage_root.join("u1");
+        tokio::fs::create_dir_all(&user_dir).await.unwrap();
+        let p1_ogg = user_dir.join("f_p1.ogg");
+        let p2_ogg = user_dir.join("f_p2.ogg");
+        for (out, freq) in [(&p1_ogg, 440u32), (&p2_ogg, 660u32)] {
+            let mut cmd = tokio::process::Command::new(&cfg.ffmpeg);
+            cmd.args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("sine=frequency={freq}:duration=1"),
+                "-c:a",
+                "libopus",
+                "-f",
+                "ogg",
+            ])
+            .arg(out);
+            assert!(media::run(&mut cmd).await);
+        }
+
+        // Stored export path uses the real directory, while settings point at the symlink alias.
+        // Recording 1 holds `2026-11-25.ogg` and recording 2 holds `2026-11-25 (2).ogg`.
+        let export1_real = real_export.join("2026-11-25.ogg");
+        let export2_alias = alias_export.join("2026-11-25 (2).ogg");
+        tokio::fs::copy(&p1_ogg, &export1_real).await.unwrap();
+        tokio::fs::copy(&p2_ogg, &export2_alias).await.unwrap();
+
+        let state = AppState::new(cfg, crate::db::open_memory().await.unwrap());
+        let now = now_ms();
+        sqlx::query(
+            "INSERT INTO users (id, email, created_at, updated_at) VALUES ('u1', 'u1@example.test', ?, ?)",
+        )
+        .bind(now)
+        .bind(now)
+        .execute(&state.db)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO user_settings (user_id, data, updated_at) VALUES ('u1', ?, ?)")
+            .bind(
+                serde_json::json!({
+                    "autoExport": true,
+                    "autoExportFolder": alias_export.to_string_lossy(),
+                    "autoExportFormat": "original",
+                    "autoExportTitleMode": "date",
+                })
+                .to_string(),
+            )
+            .bind(now)
+            .execute(&state.db)
+            .await
+            .unwrap();
+
+        let enc1 = state
+            .config
+            .field_key
+            .encrypt(&export1_real.to_string_lossy());
+        let enc2 = state
+            .config
+            .field_key
+            .encrypt(&export2_alias.to_string_lossy());
+        let p1_len = tokio::fs::metadata(&p1_ogg).await.unwrap().len() as i64;
+        let p2_len = tokio::fs::metadata(&p2_ogg).await.unwrap().len() as i64;
+        sqlx::query(
+            "INSERT INTO recordings (id, user_id, device_sn, plaud_file_id, filename, duration, start_time, end_time, \
+             filesize, file_md5, storage_type, storage_path, auto_export_path, auto_export_eligible, plaud_version, is_trash, created_at, updated_at, title_source) \
+             VALUES ('rec-1', 'u1', 'SN1', 'f_p1', 't', ?, ?, ?, ?, 'm1', 'local', 'u1/f_p1.ogg', ?, 1, '1', 0, ?, ?, 'date'), \
+                    ('rec-2', 'u1', 'SN1', 'f_p2', 't', ?, ?, ?, ?, 'm2', 'local', 'u1/f_p2.ogg', ?, 1, '2', 0, ?, ?, 'date')",
+        )
+        .bind(FIVE_HOURS)
+        .bind(BASE_START)
+        .bind(BASE_START + FIVE_HOURS)
+        .bind(p1_len)
+        .bind(&enc1)
+        .bind(now)
+        .bind(now)
+        .bind(TWO_HOURS)
+        .bind(BASE_START + FIVE_HOURS + 1_000)
+        .bind(BASE_START + FIVE_HOURS + 1_000 + TWO_HOURS)
+        .bind(p2_len)
+        .bind(&enc2)
+        .bind(now)
+        .bind(now)
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+        let open_tails = load_open_tail_anchors(&state, "u1").await.unwrap();
+        let all_anchors = load_candidate_anchors(&state, "u1", open_tails, &[])
+            .await
+            .unwrap();
+        let plans = plan_chains(&all_anchors, vec![]);
+        let ChainPlan::Consolidate(segs) = &plans[0] else {
+            panic!("expected Consolidate");
+        };
+        let client = Client::new("http://127.0.0.1:1", "unused");
+        execute_consolidate(&state, "u1", &client, segs)
+            .await
+            .unwrap();
+
+        // The canonical consolidated file must still exist via real filesystem identity and the
+        // redundant `(2)` export must be cleaned up.
+        assert!(
+            export1_real.exists(),
+            "consolidated canonical file must survive"
+        );
+        assert!(
+            !export2_alias.exists(),
+            "redundant (2) sibling must be removed"
+        );
+        let probe = media::probe(&state.config.ffprobe, &export1_real)
+            .await
+            .unwrap();
+        assert!(probe.duration_ms >= 1800);
     }
 }

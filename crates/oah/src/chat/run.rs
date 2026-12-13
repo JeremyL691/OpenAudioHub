@@ -477,15 +477,20 @@ fn context_limit() -> Outcome {
 
 async fn note(session: &mut Session<'_>, messages: &Value) -> Result<String, Outcome> {
     let input = estimate_tokens(messages);
-    if input + NOTE_OUTPUT as usize + CONTEXT_RESERVE > session.context
+    let note_budget = crate::ai::safe_output_budget(
+        &session.job.provider.name,
+        &session.job.provider.chat_model(),
+        NOTE_OUTPUT,
+    );
+    if input + note_budget as usize + CONTEXT_RESERVE > session.context
         || session.budget.calls + 1 >= MAX_CALLS
     {
         return Err(context_limit());
     }
-    if let Err((code, message)) = session.budget.reserve(input, NOTE_OUTPUT) {
+    if let Err((code, message)) = session.budget.reserve(input, note_budget) {
         return Err(Outcome::failed(code, message));
     }
-    call(session, messages, NOTE_OUTPUT).await
+    call(session, messages, note_budget).await
 }
 
 /// Writes the answer, streaming it into the saved text.
@@ -501,7 +506,11 @@ async fn write(
     if room < MIN_OUTPUT_TOKENS as usize {
         return context_limit();
     }
-    let output = answer_output(session.context).min(room as u32);
+    let output = crate::ai::safe_output_budget(
+        &session.job.provider.name,
+        &session.job.provider.chat_model(),
+        answer_output(session.context).min(room as u32),
+    );
     if let Err((code, message)) = budget.reserve(input, output) {
         return Outcome::failed(code, message);
     }

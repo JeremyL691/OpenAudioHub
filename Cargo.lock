@@ -3422,6 +3422,7 @@ dependencies = [
  "hmac 0.12.1",
  "jiff",
  "lettre",
+ "libc",
  "md-5 0.10.6",
  "ort",
  "rand 0.9.5",
@@ -3679,6 +3680,7 @@ version = "1.7.1"
 dependencies = [
  "axum",
  "fs4",
+ "libc",
  "oah",
  "reqwest",
  "serde_json",

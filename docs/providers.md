@@ -50,20 +50,22 @@ credentials, request contents, or audio.
 | Provider | Base address | Default transcription model | Transcription | Summaries |
 |---|---|---|---|---|
 | OpenAI | `https://api.openai.com/v1` | `whisper-1` (server fallback); `gpt-transcribe` (new settings preset) | Yes | Yes |
-| Google Gemini | `https://generativelanguage.googleapis.com/v1beta` | `gemini-2.0-flash` | Yes. Audio over the inline budget uses the Files API and is deleted after use. A proxy must support file upload and resource routes on the same origin. | Yes |
+| Google Gemini | `https://generativelanguage.googleapis.com/v1beta` | `gemini-3.5-transcribe` | Yes. Audio over the inline budget uses the Files API and is deleted after use. A proxy must support file upload and resource routes on the same origin. | Yes |
 | ElevenLabs | `https://api.elevenlabs.io/v1` | `scribe_v2` | Yes. Audio up to 128 MB. Speaker labels are supported. | No |
 | Groq | `https://api.groq.com/openai/v1` | `whisper-large-v3-turbo` | Yes | Yes |
-| Together AI | `https://api.together.xyz/v1` | `openai/whisper-large-v3` | Yes | Yes |
-| OpenRouter | `https://openrouter.ai/api/v1` | `google/gemini-2.5-flash-lite` | Yes. Models discovered in its dedicated STT catalog use the STT endpoint; models discovered only in its audio-capable chat catalog use chat. | Yes |
+| Together AI | `https://api.together.ai/v1` | `openai/whisper-large-v3` | Yes | Yes |
+| OpenRouter | `https://openrouter.ai/api/v1` | `google/gemini-2.5-flash` | Yes. Models discovered in its dedicated STT catalog use the STT endpoint; models discovered only in its audio-capable chat catalog use chat. | Yes |
 | SiliconFlow (China) | `https://api.siliconflow.cn/v1` | `FunAudioLLM/SenseVoiceSmall` | Yes | Yes |
-| OpenCode Go | `https://opencode.ai/inference/go/v1` | none | No | Yes |
-| LM Studio | `http://localhost:1234/v1` | none | Yes | Yes |
+| OpenCode Go | `https://opencode.ai/zen/go/v1` | none | No | Yes |
+| LM Studio | `http://localhost:1234/v1` | none | No | Yes |
 | Ollama | `http://localhost:11434/v1` | none | Yes | Yes |
 | Custom | none | none | Yes | Yes |
 
-A **Custom** provider with an empty base address uses `https://api.openai.com/v1`. Set the base address to use any other service.
+A **Custom** provider requires an explicit base address, including when it points at OpenAI.
 
-OpenCode Go receives an `x-opencode-session` header. Its value is `openaudiohub` unless you set `OPENCODE_GO_SESSION_ID` on the server. See [Environment variables](environment-variables.md#transcription-and-long-recordings).
+OpenCode Go receives an `x-opencode-session` header. It uses `OPENCODE_GO_SESSION_ID` when set, otherwise the recording or chat session ID when available, and `openaudiohub` as a fallback. See [Environment variables](environment-variables.md#transcription-and-long-recordings).
+
+LM Studio is chat-only. Gemini selects the audio protocol from the model's capability without silently switching models after a failure. Multi-user deployments pin Gemini proxy DNS results to public addresses; desktop and single-user deployments can use explicitly configured local or private proxies. Gemini requests never follow redirects.
 
 ElevenLabs can transcribe but cannot write summaries. Use another provider for summaries.
 
@@ -96,7 +98,7 @@ If you do not enter a default model, OpenAudioHub uses these:
 - **Transcription:** the preset's transcription model. For a provider with no preset, it uses `whisper-1`.
 - **Summaries and titles:** the default model you entered, unless that model is a transcription model. Then it uses the preset's chat model. Then it uses a model that fits the base address. For a service it does not know, it uses `gpt-4o-mini`.
 
-Models with `whisper`, `asr`, `sensevoice`, `telespeech`, `transcribe`, `scribe`, `parakeet` or `speech` in their names are treated as transcription models.
+Models with `whisper`, `asr`, `sensevoice`, `telespeech`, `transcribe`, `scribe`, `parakeet`, `speech` or `voxtral` in their names are treated as transcription models.
 
 In **Settings → Providers**, add or edit a provider and choose **Fetch latest models** next to the model field. An existing provider uses its saved API key unless you enter a replacement. Fetching adds matching models to the picker for that edit without changing the selected model. To use a fetched model, select it and save.
 
@@ -138,7 +140,7 @@ This option transcribes without an account with an AI service. Summaries still n
 
 LM Studio and Ollama run on your own computer. Their audio and text never leave it.
 
-- **Mac app.** Use `http://localhost:1234/v1` for LM Studio, or `http://localhost:11434/v1` for Ollama. Your Mac is the computer that runs the models, so `localhost` works.
+- **Mac app.** Use `http://localhost:1234/v1` for LM Studio, or `http://localhost:11434/v1` for Ollama. Your Mac is the computer that runs the models, so `localhost` works and the API key can be left empty.
 - **Self-hosted server.** `localhost` means the server container, not your computer. On Docker Desktop for Mac, use `http://host.docker.internal:1234/v1` or `http://host.docker.internal:11434/v1`. On a server, use the address of the machine that runs the model.
 
 Start the model server first. LM Studio needs its local server turned on. Ollama needs to be running.

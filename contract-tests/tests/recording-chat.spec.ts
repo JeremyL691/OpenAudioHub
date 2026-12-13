@@ -321,4 +321,58 @@ test.describe("recording chat", () => {
         const res = await api.get(`/api/recordings/${id}/chat`);
         expect(res.headers()["cache-control"]).toBe("private, no-store");
     });
+
+    test("switching models overrides the saved enhancement model on ask and retry", async () => {
+        const api = await user("chat-model-switch");
+        const providerId = await addProvider(api, {
+            defaultModel: "fake-chat-1",
+            transcriptionModel: "fake-whisper-1",
+            enhancementModel: "fake-chat-1",
+            enhancementModels: ["fake-chat-1", "fake-chat-2"],
+        });
+        const id = await transcribedRecording(api);
+        const patch = await api.patch(`/api/recordings/${id}/chat`, {
+            data: { providerId, model: "fake-chat-2" },
+        });
+        expect(patch.status()).toBe(200);
+
+        const before = (await fakeAiRequests("/chat/completions")).reduce((m, r) => Math.max(m, r.seq), 0);
+        const ask = await api.post(`/api/recordings/${id}/chat/turns`, {
+            data: { question: "Which model answered?", requestId: "req-model-switch" },
+        });
+        expect(ask.status()).toBe(202);
+        const { turn } = (await ask.json()) as { turn: Turn };
+        const finished = await waitForTurn(api, id, turn.id);
+        expect(finished.status).toBe("completed");
+        const asked = (await fakeAiRequests("/chat/completions")).filter(
+            (r) => r.seq > before && (r.json as { stream?: boolean } | null)?.stream === true,
+        );
+        expect((asked.at(-1)?.json as { model?: string } | null)?.model).toBe("fake-chat-2");
+
+        const beforeRetry = (await fakeAiRequests("/chat/completions")).reduce((m, r) => Math.max(m, r.seq), 0);
+        const retry = await api.post(`/api/recordings/${id}/chat/turns/${turn.id}/retry`);
+        expect(retry.status()).toBe(202);
+        const retriedTurn = ((await retry.json()) as { turn: Turn }).turn;
+        const retriedFinished = await waitForTurn(api, id, retriedTurn.id);
+        expect(retriedFinished.status).toBe("completed");
+        const retried = (await fakeAiRequests("/chat/completions")).filter(
+            (r) => r.seq > beforeRetry && (r.json as { stream?: boolean } | null)?.stream === true,
+        );
+        expect((retried.at(-1)?.json as { model?: string } | null)?.model).toBe("fake-chat-2");
+    });
+
+    test("a mid-stream SSE error frame fails the turn instead of completing truncated output", async () => {
+        const api = await user("chat-sse-error");
+        await addProvider(api);
+        const id = await transcribedRecording(api);
+        await fakeAiControl("/__stream", { errorAfter: 1 });
+        const ask = await api.post(`/api/recordings/${id}/chat/turns`, {
+            data: { question: "What happened?", requestId: "req-sse-err" },
+        });
+        expect(ask.status()).toBe(202);
+        const { turn } = (await ask.json()) as { turn: Turn };
+        const finished = await waitForTurn(api, id, turn.id);
+        expect(finished.status).toBe("failed");
+        await fakeAiControl("/__stream", { errorAfter: 0 });
+    });
 });

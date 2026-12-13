@@ -93,7 +93,10 @@ impl Capability {
         let silicon = provider == "SiliconFlow (China)";
         let timestamps = match protocol {
             OpenAiAudio => {
-                !silicon && !model_id.starts_with("gpt-4o") && model_id != "gpt-transcribe"
+                !silicon
+                    && !model_id.starts_with("gpt-4o")
+                    && model_id != "gpt-transcribe"
+                    && !model_id.contains("voxtral")
             }
             OpenAiDiarized | ElevenLabs | GeminiTranscribe => true,
             _ => false,

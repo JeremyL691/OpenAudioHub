@@ -37,7 +37,31 @@ let answerOverride = null;
  * How a streamed chat answer behaves. `delayMs` waits before each piece so a test can see the
  * answer arrive in order, and `failAfter` drops the connection after that many pieces.
  */
-const streamControl = { delayMs: 0, failAfter: 0 };
+const streamControl = { delayMs: 0, failAfter: 0, errorAfter: 0 };
+
+function isReasoningOrGpt5(model) {
+    if (typeof model !== "string") return false;
+    const bare = model.trim().split("/").at(-1)?.toLowerCase() ?? "";
+    return (
+        bare.startsWith("gpt-5") ||
+        bare === "o1" ||
+        bare.startsWith("o1-") ||
+        bare === "o3" ||
+        bare.startsWith("o3-") ||
+        bare === "o4" ||
+        bare.startsWith("o4-")
+    );
+}
+
+function hasInputAudio(messages) {
+    for (const m of messages ?? []) {
+        if (!Array.isArray(m?.content)) continue;
+        for (const p of m.content) {
+            if (p?.type === "input_audio") return true;
+        }
+    }
+    return false;
+}
 
 function send(res, status, body) {
     res.writeHead(status, { "content-type": "application/json" });
@@ -162,7 +186,7 @@ createServer((req, res) => {
         }
         if (req.method === "POST" && path === "/__stream") {
             const body = raw.length ? JSON.parse(raw.toString("utf8")) : {};
-            for (const key of ["delayMs", "failAfter"]) {
+            for (const key of ["delayMs", "failAfter", "errorAfter"]) {
                 if (body[key] !== undefined) streamControl[key] = body[key];
             }
             return send(res, 200, streamControl);
@@ -178,7 +202,7 @@ createServer((req, res) => {
                 text: null,
                 proportional: false,
             });
-            Object.assign(streamControl, { delayMs: 0, failAfter: 0 });
+            Object.assign(streamControl, { delayMs: 0, failAfter: 0, errorAfter: 0 });
             return send(res, 200, { ok: true });
         }
         if (req.method === "POST" && path === "/__answer") {
@@ -200,10 +224,21 @@ createServer((req, res) => {
             path,
             headers: { authorization: req.headers.authorization ? "present" : "absent", "xi-api-key": req.headers["xi-api-key"] ? "present" : "absent" },
             fields,
-            json: json && { ...json, messages: json.messages ? messageText(json.messages) : undefined },
+            json: json && {
+                ...json,
+                messages: json.messages ? messageText(json.messages) : undefined,
+                hasInputAudio: hasInputAudio(json.messages),
+            },
         });
         if (requests.length > 50) requests.shift();
 
+        if (req.method === "GET" && url.pathname === "/together/v1/models") {
+            return send(res, 200, [
+                { id: "meta-llama/Llama-3.3-70B-Instruct-Turbo" },
+                { id: "black-forest-labs/FLUX.1-schnell" },
+                { id: "openai/whisper-large-v3" },
+            ]);
+        }
         if (req.method === "GET" && path === "/models") {
             return send(res, 200, {
                 object: "list",
@@ -260,6 +295,20 @@ createServer((req, res) => {
             );
             return send(res, 200, { language_code: "en", text: TRANSCRIPT_TEXT, words });
         }
+        if (req.method === "POST" && path === "/chat/completions") {
+            if (isReasoningOrGpt5(json?.model)) {
+                if (json?.temperature !== undefined) {
+                    return send(res, 400, {
+                        error: { message: "Unsupported parameter: 'temperature' is not supported with this model." },
+                    });
+                }
+                if (json?.max_tokens !== undefined || json?.max_completion_tokens === undefined) {
+                    return send(res, 400, {
+                        error: { message: "Unsupported parameter: use 'max_completion_tokens' instead of 'max_tokens'." },
+                    });
+                }
+            }
+        }
         if (req.method === "POST" && path === "/chat/completions" && json?.stream) {
             // A streamed answer: the reply is cut into pieces so a reader sees it arrive.
             const answer = answerOverride ?? CHAT_TEXT;
@@ -273,6 +322,13 @@ createServer((req, res) => {
             const write = () => {
                 if (streamControl.failAfter > 0 && sent >= streamControl.failAfter) {
                     res.destroy();
+                    return;
+                }
+                if (streamControl.errorAfter > 0 && sent >= streamControl.errorAfter) {
+                    res.write(
+                        'data: {"error":{"code":502,"message":"Upstream model stream interrupted"}}\n\n',
+                    );
+                    res.end();
                     return;
                 }
                 if (sent >= pieces.length) {

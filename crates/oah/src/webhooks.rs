@@ -1030,6 +1030,30 @@ fn signature(secret: &str, message: &[u8]) -> String {
     hex::encode(mac.finalize().into_bytes())
 }
 
+/// Resolves `url`'s host and confirms every returned socket address is publicly routable.
+pub(crate) async fn resolve_public_host(
+    url: &reqwest::Url,
+) -> Result<(String, Vec<SocketAddr>), String> {
+    let (host, literal) = split_host(url)?;
+    if blocked_name(&host) {
+        return Err("Target host is not public".into());
+    }
+    let port = url
+        .port_or_known_default()
+        .ok_or("Target URL has no port")?;
+    let addresses: Vec<SocketAddr> = match literal {
+        Some(ip) => vec![SocketAddr::new(ip, port)],
+        None => tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .map_err(|e| e.to_string())?
+            .collect(),
+    };
+    if addresses.is_empty() || addresses.iter().any(|a| !public_ip(a.ip())) {
+        return Err("Target host does not resolve exclusively to public addresses".into());
+    }
+    Ok((host, addresses))
+}
+
 async fn validate_target(
     url: &reqwest::Url,
     strict: bool,
@@ -1040,29 +1064,12 @@ async fn validate_target(
     if url.scheme() != "https" {
         return Err("Strict webhook targets require HTTPS".into());
     }
-    let (host, literal) = split_host(url)?;
-    if blocked_name(&host) {
-        return Err("Webhook host is not public".into());
-    }
-    let port = url
-        .port_or_known_default()
-        .ok_or("Webhook URL has no port")?;
-    let addresses: Vec<SocketAddr> = match literal {
-        Some(ip) => vec![SocketAddr::new(ip, port)],
-        None => tokio::net::lookup_host((host.as_str(), port))
-            .await
-            .map_err(|e| e.to_string())?
-            .collect(),
-    };
-    if addresses.is_empty() || addresses.iter().any(|a| !public_ip(a.ip())) {
-        return Err("Webhook host does not resolve exclusively to public addresses".into());
-    }
-    Ok(Some((host, addresses)))
+    resolve_public_host(url).await.map(Some)
 }
 
 /// The host of a URL without brackets, plus its address when the URL holds an IP literal.
-fn split_host(url: &reqwest::Url) -> Result<(String, Option<IpAddr>), String> {
-    let raw = url.host_str().ok_or("Webhook URL has no host")?;
+pub(crate) fn split_host(url: &reqwest::Url) -> Result<(String, Option<IpAddr>), String> {
+    let raw = url.host_str().ok_or("URL has no host")?;
     // `host_str` keeps the brackets of an IPv6 literal.
     let host = raw
         .trim_start_matches('[')
@@ -1073,13 +1080,13 @@ fn split_host(url: &reqwest::Url) -> Result<(String, Option<IpAddr>), String> {
 }
 
 /// Names that never count as public, whatever they resolve to.
-fn blocked_name(host: &str) -> bool {
+pub(crate) fn blocked_name(host: &str) -> bool {
     host == "localhost"
         || [".localhost", ".local", ".internal", ".home.arpa", ".lan"]
             .iter()
             .any(|suffix| host.ends_with(suffix))
 }
-fn public_ip(ip: IpAddr) -> bool {
+pub(crate) fn public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => public_v4(ip),
         IpAddr::V6(ip) => {

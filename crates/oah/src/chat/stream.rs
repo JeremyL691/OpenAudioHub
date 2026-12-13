@@ -11,7 +11,11 @@ use reqwest::header;
 use serde_json::{Value, json};
 
 use crate::ai::scheduler::{self, Priority};
-use crate::ai::{Provider, chat_body, client, status_error, with_provider_headers};
+use crate::ai::{
+    Provider, chat_body, client, extract_openai_content, extract_upstream_error,
+    gemini_endpoint_for, read_error_body, safe_output_budget, status_error_with_body,
+    with_bearer_auth, with_provider_headers_for,
+};
 use crate::chat::capabilities::Effort;
 
 /// The bounds one call works within.
@@ -170,12 +174,11 @@ pub fn parse_openai_chunk(data: &str) -> Option<ChunkData> {
     let value: Value = serde_json::from_str(data).ok()?;
     let choice = value.get("choices")?.as_array()?.first()?;
     let delta = choice.get("delta");
-    let content = delta
+    let raw_content = delta
         .and_then(|d| d.get("content"))
         .or_else(|| choice.get("message").and_then(|m| m.get("content")))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+        .map(extract_openai_content)
+        .filter(|s| !s.is_empty());
     let reasoning = delta
         .and_then(|d| d.get("reasoning_content").or_else(|| d.get("reasoning")))
         .and_then(Value::as_str)
@@ -186,10 +189,58 @@ pub fn parse_openai_chunk(data: &str) -> Option<ChunkData> {
         .and_then(Value::as_str)
         .map(str::to_owned);
     Some(ChunkData {
-        content,
+        content: raw_content,
         reasoning,
         finish_reason,
     })
+}
+
+/// Detects an in-stream JSON error frame (such as OpenRouter mid-stream SSE errors).
+pub fn parse_sse_error(data: &str, secret: &str) -> Option<String> {
+    if data == "[DONE]" {
+        return None;
+    }
+    let value: Value = serde_json::from_str(data).ok()?;
+    let err = value.get("error")?;
+    if err.is_null() {
+        return None;
+    }
+    let detail = extract_upstream_error(data, secret)
+        .unwrap_or_else(|| "The provider returned a streaming error.".to_owned());
+    Some(detail)
+}
+
+fn is_length_finish_reason(reason: Option<&str>) -> bool {
+    matches!(reason, Some("length" | "MAX_TOKENS"))
+}
+
+/// Maps an effort level into Gemini 2.5 `thinkingBudget` or Gemini 3+/4 `thinkingLevel`.
+pub fn gemini_thinking_config(model: &str, effort: Effort) -> Value {
+    let bare = model
+        .trim()
+        .trim_start_matches("models/")
+        .to_ascii_lowercase();
+    if bare.starts_with("gemini-2.5") {
+        let budget: u32 = match effort {
+            Effort::Minimal => {
+                if bare.contains("pro") {
+                    128
+                } else {
+                    0
+                }
+            }
+            Effort::Low => 1_024,
+            Effort::Medium => 8_192,
+            Effort::High | Effort::Xhigh | Effort::Max => 24_576,
+        };
+        json!({ "thinkingBudget": budget })
+    } else {
+        let level = match effort {
+            Effort::Xhigh | Effort::Max => "high",
+            other => other.as_str(),
+        };
+        json!({ "thinkingLevel": level })
+    }
 }
 
 /// The text of one Gemini delta. A part marked as a thought is returned as reasoning.
@@ -265,7 +316,16 @@ impl StreamError {
     }
 }
 
-fn check_upstream_error(data: &str) -> Result<(), StreamError> {
+fn check_upstream_error(data: &str, secret: &str) -> Result<(), StreamError> {
+    if let Some(detail) = parse_sse_error(data, secret) {
+        return Err(StreamError {
+            code: "AI_PROVIDER_API_ERROR",
+            message: format!("The provider returned a streaming error: {detail}")
+                .chars()
+                .take(300)
+                .collect(),
+        });
+    }
     if let Ok(value) = serde_json::from_str::<Value>(data)
         && (!value["error"].is_null() || value["choices"][0]["finish_reason"] == "error")
     {
@@ -335,7 +395,9 @@ async fn openai(
     on_thinking: impl Fn() + Send + 'static,
 ) -> Result<Completion, StreamError> {
     let model = provider.chat_model();
-    let (effort, budget) = openai_body_flags(effort, budget);
+    crate::ai::validate_runtime_provider(provider).map_err(StreamError::from_ai)?;
+    let clamped_budget = safe_output_budget(&provider.name, &model, budget);
+    let (effort, budget) = openai_body_flags(effort, clamped_budget);
     let body = chat_body(
         &provider.capability(&model, false),
         messages,
@@ -344,12 +406,18 @@ async fn openai(
         effort.as_deref(),
         true,
     );
-    let req = client()
-        .post(format!("{}/chat/completions", provider.base_url))
-        .bearer_auth(&provider.api_key);
-    let request = with_provider_headers(req, &provider.name, &provider.base_url)
-        .timeout(timeout)
-        .json(&body);
+    let req = with_bearer_auth(
+        client().post(format!("{}/chat/completions", provider.base_url)),
+        &provider.api_key,
+    );
+    let request = with_provider_headers_for(
+        req,
+        &provider.name,
+        &provider.base_url,
+        provider.session_id.as_deref(),
+    )
+    .timeout(timeout)
+    .json(&body);
     let response = scheduler::send(
         request,
         Priority::Interactive,
@@ -357,7 +425,15 @@ async fn openai(
     )
     .await
     .map_err(StreamError::from_ai)?;
-    read_response(response, limits, parse_openai_chunk, on_text, on_thinking).await
+    read_response(
+        response,
+        &provider.api_key,
+        limits,
+        parse_openai_chunk,
+        on_text,
+        on_thinking,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -373,20 +449,29 @@ async fn gemini(
     on_thinking: impl Fn() + Send + 'static,
 ) -> Result<Completion, StreamError> {
     let model = provider.chat_model();
+    let clamped_budget = safe_output_budget(&provider.name, &model, budget);
     let (contents, system) = gemini_messages(messages);
-    let mut generation = json!({ "temperature": temperature, "maxOutputTokens": budget });
+    let mut generation = json!({ "temperature": temperature, "maxOutputTokens": clamped_budget });
     if let Some(effort) = effort {
-        generation["thinkingConfig"] = json!({ "thinkingLevel": effort.as_str() });
+        generation["thinkingConfig"] = gemini_thinking_config(&model, effort);
     }
     let mut body = json!({ "contents": contents, "generationConfig": generation });
     if !system.is_empty() {
         body["systemInstruction"] = json!({ "parts": system });
     }
-    let url = format!(
-        "{}?alt=sse",
-        crate::ai::gemini_endpoint(&provider.base_url, &model, "streamGenerateContent")
-    );
-    let request = client()
+    crate::ai::validate_runtime_provider(provider).map_err(StreamError::from_ai)?;
+    let endpoint = gemini_endpoint_for(
+        &provider.base_url,
+        &model,
+        "streamGenerateContent",
+        provider.allow_local_base,
+    )
+    .map_err(StreamError::from_ai)?;
+    let url = format!("{endpoint}?alt=sse");
+    let http = crate::ai::gemini_client_for(&url, provider.allow_local_base)
+        .await
+        .map_err(StreamError::from_ai)?;
+    let request = http
         .post(url)
         .header("x-goog-api-key", &provider.api_key)
         .timeout(timeout)
@@ -398,7 +483,15 @@ async fn gemini(
     )
     .await
     .map_err(StreamError::from_ai)?;
-    read_response(response, limits, parse_gemini_chunk, on_text, on_thinking).await
+    read_response(
+        response,
+        &provider.api_key,
+        limits,
+        parse_gemini_chunk,
+        on_text,
+        on_thinking,
+    )
+    .await
 }
 
 /// Turns chat messages into Gemini contents, as the non-streaming path does.
@@ -429,13 +522,20 @@ fn gemini_messages(messages: &Value) -> (Vec<Value>, Vec<Value>) {
 /// Reads the events of a response, keeping the answer text they carry.
 async fn read_response(
     mut response: scheduler::Response,
+    secret: &str,
     limits: Limits,
     parse_chunk: fn(&str) -> Option<ChunkData>,
     on_text: impl Fn(&str) + Send + 'static,
     on_thinking: impl Fn() + Send + 'static,
 ) -> Result<Completion, StreamError> {
     if !response.status().is_success() {
-        return Err(StreamError::from_ai(status_error(response.status())));
+        let code = response.status();
+        let body = read_error_body(response).await;
+        return Err(StreamError::from_ai(status_error_with_body(
+            code,
+            body.as_deref(),
+            secret,
+        )));
     }
 
     let is_json = response
@@ -453,17 +553,20 @@ async fn read_response(
             return Err(StreamError::limit(LimitError::Response));
         }
         let text = String::from_utf8_lossy(&bytes);
-        check_upstream_error(&text)?;
+        check_upstream_error(&text, secret)?;
         if let Some(chunk) = parse_chunk(&text) {
-            if let Some(content) = chunk.content {
-                on_text(&content);
-                return Ok(Completion { text: content });
-            }
-            if chunk.finish_reason.as_deref() == Some("length") {
+            if is_length_finish_reason(chunk.finish_reason.as_deref()) {
+                if chunk.content.is_some() {
+                    return Err(StreamError::incomplete());
+                }
                 return Err(StreamError {
                     code: "AI_REASONING_EXHAUSTED",
                     message: "The model exhausted its output budget during thinking. Try asking with a lower thinking level or a shorter question.".to_owned(),
                 });
+            }
+            if let Some(content) = chunk.content {
+                on_text(&content);
+                return Ok(Completion { text: content });
             }
         }
         return Err(StreamError::empty());
@@ -486,7 +589,7 @@ async fn read_response(
         }
         .map_err(StreamError::limit)?;
         for event in events {
-            check_upstream_error(&event.data)?;
+            check_upstream_error(&event.data, secret)?;
             saw_done |= event.data == "[DONE]";
             if let Some(chunk_data) = parse_chunk(&event.data) {
                 if chunk_data.reasoning.is_some() {
@@ -511,7 +614,7 @@ async fn read_response(
     }
 
     if text.trim().is_empty() {
-        if last_finish_reason.as_deref() == Some("length") && saw_reasoning {
+        if is_length_finish_reason(last_finish_reason.as_deref()) && saw_reasoning {
             return Err(StreamError {
                 code: "AI_REASONING_EXHAUSTED",
                 message: "The model exhausted its output budget during thinking. Try asking with a lower thinking level or a shorter question.".to_owned(),
@@ -561,6 +664,7 @@ mod tests {
         let received = seen.clone();
         let result = read_response(
             response,
+            "",
             Limits::default(),
             parse_openai_chunk,
             move |piece| received.lock().unwrap().push_str(piece),
@@ -568,7 +672,64 @@ mod tests {
         )
         .await;
         assert_eq!(seen.lock().unwrap().as_str(), "Partial");
-        assert!(matches!(result, Err(e) if e.code == "AI_INCOMPLETE_RESPONSE"));
+        assert!(matches!(result, Err(e) if e.code == "AI_PROVIDER_API_ERROR"));
         server.abort();
+    }
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::*;
+
+    #[test]
+    fn gemini_thinking_config_splits_2_5_budget_and_3_plus_level() {
+        assert_eq!(
+            gemini_thinking_config("gemini-2.5-flash", Effort::Minimal),
+            json!({ "thinkingBudget": 0 })
+        );
+        assert_eq!(
+            gemini_thinking_config("gemini-2.5-pro", Effort::Minimal),
+            json!({ "thinkingBudget": 128 })
+        );
+        assert_eq!(
+            gemini_thinking_config("gemini-2.5-flash", Effort::Medium),
+            json!({ "thinkingBudget": 8_192 })
+        );
+        assert_eq!(
+            gemini_thinking_config("gemini-3.8-flash", Effort::Medium),
+            json!({ "thinkingLevel": "medium" })
+        );
+        assert_eq!(
+            gemini_thinking_config("gemini-3.8-pro", Effort::Max),
+            json!({ "thinkingLevel": "high" })
+        );
+        assert_eq!(
+            gemini_thinking_config("gemini-4-argon", Effort::Xhigh),
+            json!({ "thinkingLevel": "high" })
+        );
+    }
+
+    #[test]
+    fn parse_sse_error_catches_openrouter_and_masks_secret() {
+        let frame = r#"{"error":{"code":502,"message":"Provider overloaded for key sk-abc"}}"#;
+        let msg = parse_sse_error(frame, "sk-abc").unwrap();
+        assert!(msg.contains("Provider overloaded"));
+        assert!(!msg.contains("sk-abc"));
+        assert!(parse_sse_error(r#"{"choices":[{"delta":{"content":"hi"}}]}"#, "sk-abc").is_none());
+        assert!(parse_sse_error("[DONE]", "sk-abc").is_none());
+    }
+
+    #[test]
+    fn parse_openai_chunk_accepts_array_content_parts() {
+        let frame = r#"{"choices":[{"delta":{"content":[{"type":"text","text":"Hello "},{"type":"text","text":"world"}]},"finish_reason":null}]}"#;
+        let parsed = parse_openai_chunk(frame).unwrap();
+        assert_eq!(parsed.content.as_deref(), Some("Hello world"));
+    }
+
+    #[test]
+    fn length_finish_reason_recognises_openai_and_gemini() {
+        assert!(is_length_finish_reason(Some("length")));
+        assert!(is_length_finish_reason(Some("MAX_TOKENS")));
+        assert!(!is_length_finish_reason(Some("STOP")));
     }
 }

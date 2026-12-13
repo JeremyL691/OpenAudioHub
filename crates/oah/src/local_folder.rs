@@ -160,6 +160,7 @@ struct ExistingRow {
     waveform_peaks: Option<String>,
     auto_export_path: Option<String>,
     auto_export_target: Option<String>,
+    auto_export_sha256: Option<String>,
     deleted_at: Option<i64>,
 }
 
@@ -170,6 +171,7 @@ struct Candidate {
     stem: String,
     filesize: i64,
     start_ms: i64,
+    mtime_ms: Option<i64>,
 }
 
 fn insert_active_path(set: &mut HashSet<String>, raw: &str) {
@@ -207,7 +209,7 @@ pub async fn sync_user(
 
     let mut existing: Vec<ExistingRow> = sqlx::query_as(
         "SELECT id, plaud_file_id, filename, storage_type, storage_path, file_md5, filesize, title_source, \
-                waveform_peaks, auto_export_path, auto_export_target, deleted_at \
+                waveform_peaks, auto_export_path, auto_export_target, auto_export_sha256, deleted_at \
          FROM recordings WHERE user_id = ?",
     )
     .bind(user_id)
@@ -409,23 +411,61 @@ pub async fn sync_user(
         }
     }
 
+    #[derive(Clone)]
+    struct DeletedExportFingerprint {
+        sha256: Option<String>,
+        file_md5: String,
+        filesize: i64,
+        deleted_at: i64,
+    }
     let mut active_paths: HashSet<String> = HashSet::new();
-    for r in existing.iter().filter(|r| r.deleted_at.is_none()) {
-        insert_active_path(&mut active_paths, &r.storage_path);
-        if let Some(enc) = r.auto_export_path.as_deref()
-            && let Ok(dec) = state.config.field_key.decrypt(enc)
-        {
-            insert_active_path(&mut active_paths, &dec);
-        }
-        if let Some(enc) = r.auto_export_target.as_deref()
-            && let Ok(dec) = state.config.field_key.decrypt(enc)
-        {
-            insert_active_path(&mut active_paths, &dec);
-        }
-        if r.storage_type != "local_folder"
-            && let Some(exp) = zip_export_paths.get(&r.id)
-        {
-            insert_active_path(&mut active_paths, exp);
+    let mut deleted_export_paths: HashMap<String, Vec<DeletedExportFingerprint>> = HashMap::new();
+    for r in &existing {
+        if r.deleted_at.is_none() {
+            insert_active_path(&mut active_paths, &r.storage_path);
+            if let Some(enc) = r.auto_export_path.as_deref()
+                && let Ok(dec) = state.config.field_key.decrypt(enc)
+            {
+                insert_active_path(&mut active_paths, &dec);
+            }
+            if let Some(enc) = r.auto_export_target.as_deref()
+                && let Ok(dec) = state.config.field_key.decrypt(enc)
+            {
+                insert_active_path(&mut active_paths, &dec);
+            }
+            if r.storage_type != "local_folder"
+                && let Some(exp) = zip_export_paths.get(&r.id)
+            {
+                insert_active_path(&mut active_paths, exp);
+            }
+        } else if r.storage_type != "local_folder" {
+            // Track finished exported paths of deleted internal/Plaud recordings separately so a
+            // leftover export matching its recorded fingerprint is not re-imported, while a brand
+            // new unrelated recording dropped at the same filename is still imported.
+            if let Some(enc) = r.auto_export_path.as_deref()
+                && let Ok(dec) = state.config.field_key.decrypt(enc)
+                && !dec.is_empty()
+            {
+                let fp = DeletedExportFingerprint {
+                    sha256: r
+                        .auto_export_sha256
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    file_md5: r.file_md5.clone(),
+                    filesize: r.filesize,
+                    deleted_at: r.deleted_at.unwrap_or(0),
+                };
+                deleted_export_paths
+                    .entry(dec.clone())
+                    .or_default()
+                    .push(fp.clone());
+                let norm = normalize_path(Path::new(&dec));
+                if norm != dec {
+                    deleted_export_paths.entry(norm).or_default().push(fp);
+                }
+            }
         }
     }
 
@@ -506,6 +546,7 @@ pub async fn sync_user(
             stem,
             filesize: metadata.len() as i64,
             start_ms,
+            mtime_ms: metadata.modified().ok().and_then(zip_merge::system_time_ms),
         });
     }
 
@@ -540,8 +581,34 @@ pub async fn sync_user(
             }
         };
 
+        let norm_candidate = normalize_path(&candidate.path);
+        if let Some(fps) = deleted_export_paths
+            .get(&candidate.file_path_str)
+            .or_else(|| deleted_export_paths.get(&norm_candidate))
+        {
+            let needs_sha = fps.iter().any(|fp| fp.sha256.is_some());
+            let cand_sha = if needs_sha {
+                crate::export::auto::file_sha256(&candidate.path).await
+            } else {
+                None
+            };
+            let matches_deleted_export = fps.iter().any(|fp| match (&fp.sha256, &cand_sha) {
+                (Some(expected), Some(actual)) => actual.eq_ignore_ascii_case(expected),
+                (None, _) => {
+                    (!fp.file_md5.is_empty()
+                        && fp.file_md5 == file_md5
+                        && fp.filesize == candidate.filesize)
+                        || candidate.mtime_ms.is_some_and(|m| m <= fp.deleted_at)
+                }
+                _ => false,
+            });
+            if matches_deleted_export {
+                continue;
+            }
+        }
+
         active_paths.insert(candidate.file_path_str.clone());
-        active_paths.insert(normalize_path(&candidate.path));
+        active_paths.insert(norm_candidate);
 
         let id = ids::new_id();
         let (title, title_source) = if !candidate.stem.trim().is_empty() {
@@ -631,6 +698,19 @@ pub async fn sync_user(
             let _ = state.storage.delete("local", &old_local_path).await;
             z.storage_type = "local_folder".to_owned();
             z.storage_path = candidate.file_path_str.clone();
+            continue;
+        }
+
+        // Skip files whose content matches an active internal/Plaud recording (e.g. a lossless
+        // auto-export written into a shared folder) so no duplicate folder-* row is created.
+        if !file_md5.is_empty()
+            && existing.iter().any(|r| {
+                r.deleted_at.is_none()
+                    && r.storage_type != "local_folder"
+                    && r.file_md5 == file_md5
+                    && r.filesize == candidate.filesize
+            })
+        {
             continue;
         }
 
@@ -1015,5 +1095,157 @@ mod tests {
                 .await
                 .unwrap();
         assert!(dup_deleted.is_some());
+    }
+
+    #[tokio::test]
+    async fn deleted_plaud_export_and_active_plaud_duplicate_are_not_reimported() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let config = crate::Config::for_tests(dir.path());
+        let state = AppState::new(config, crate::db::open_memory().await.unwrap());
+        sqlx::query(
+            "INSERT INTO users (id, email, created_at, updated_at) VALUES ('u', 'u@example.test', 0, 0)",
+        )
+        .execute(&state.db)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO user_settings (user_id, data, updated_at) VALUES ('u', ?, 0)")
+            .bind(
+                json!({
+                    "localStorageFolder": folder.path().to_string_lossy(),
+                    "recordingTitleMode": "original",
+                })
+                .to_string(),
+            )
+            .execute(&state.db)
+            .await
+            .unwrap();
+
+        let deleted_export = folder.path().join("2026-11-21.m4a");
+        make_tone(&state.config.ffmpeg, &deleted_export, 440).await;
+        let active_export = folder.path().join("2026-11-22.m4a");
+        make_tone(&state.config.ffmpeg, &active_export, 880).await;
+        let active_md5 = media::file_md5(&active_export).await.unwrap();
+        let active_size = std::fs::metadata(&active_export).unwrap().len() as i64;
+
+        let now = now_ms();
+        // Deleted Plaud recording whose exported file still sits in the shared folder.
+        sqlx::query(
+            "INSERT INTO recordings (id, user_id, device_sn, plaud_file_id, filename, duration, start_time, end_time, \
+             filesize, file_md5, storage_type, storage_path, auto_export_path, plaud_version, is_trash, deleted_at, created_at, updated_at, title_source) \
+             VALUES ('plaud-del', 'u', 'SN1', 'f_del', ?, 1000, 1000, 2000, 100, 'md5del', 'local', 'u/f_del.m4a', ?, '1', 0, ?, ?, ?, 'date')",
+        )
+        .bind(state.config.field_key.encrypt("2026-11-21"))
+        .bind(state.config.field_key.encrypt(&deleted_export.to_string_lossy()))
+        .bind(now)
+        .bind(now)
+        .bind(now)
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+        // Active Plaud recording with identical lossless content sitting in the shared folder without auto_export_path set yet.
+        sqlx::query(
+            "INSERT INTO recordings (id, user_id, device_sn, plaud_file_id, filename, duration, start_time, end_time, \
+             filesize, file_md5, storage_type, storage_path, plaud_version, is_trash, created_at, updated_at, title_source) \
+             VALUES ('plaud-live', 'u', 'SN1', 'f_live', ?, 1000, 2000, 3000, ?, ?, 'local', 'u/f_live.m4a', '1', 0, ?, ?, 'date')",
+        )
+        .bind(state.config.field_key.encrypt("2026-11-22"))
+        .bind(active_size)
+        .bind(&active_md5)
+        .bind(now)
+        .bind(now)
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+        let settings = effective(&state, "u").await.unwrap();
+        let report = sync_user(&state, "u", folder.path(), &settings, true)
+            .await
+            .unwrap();
+        assert_eq!(report.synced, 0);
+        assert_eq!(report.removed, 0);
+
+        let live_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM recordings WHERE user_id = 'u' AND deleted_at IS NULL",
+        )
+        .fetch_all(&state.db)
+        .await
+        .unwrap();
+        assert_eq!(live_ids, vec!["plaud-live"]);
+    }
+
+    #[tokio::test]
+    async fn new_unrelated_file_at_deleted_plaud_export_path_is_imported() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let config = crate::Config::for_tests(dir.path());
+        let state = AppState::new(config, crate::db::open_memory().await.unwrap());
+        sqlx::query(
+            "INSERT INTO users (id, email, created_at, updated_at) VALUES ('u', 'u@example.test', 0, 0)",
+        )
+        .execute(&state.db)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO user_settings (user_id, data, updated_at) VALUES ('u', ?, 0)")
+            .bind(
+                json!({
+                    "localStorageFolder": folder.path().to_string_lossy(),
+                    "recordingTitleMode": "original",
+                })
+                .to_string(),
+            )
+            .execute(&state.db)
+            .await
+            .unwrap();
+
+        let shared_path = folder.path().join("2026-11-21.m4a");
+        make_tone(&state.config.ffmpeg, &shared_path, 440).await;
+        let old_sha = crate::export::auto::file_sha256(&shared_path)
+            .await
+            .unwrap();
+        let now = now_ms();
+
+        sqlx::query(
+            "INSERT INTO recordings (id, user_id, device_sn, plaud_file_id, filename, duration, start_time, end_time, \
+             filesize, file_md5, storage_type, storage_path, auto_export_path, auto_export_sha256, plaud_version, \
+             is_trash, deleted_at, created_at, updated_at, title_source) \
+             VALUES ('plaud-del-sha', 'u', 'SN1', 'f_del_sha', ?, 1000, 1000, 2000, 100, 'md5old', 'local', 'u/f_del.m4a', ?, ?, '1', 0, ?, ?, ?, 'date')",
+        )
+        .bind(state.config.field_key.encrypt("2026-11-21"))
+        .bind(state.config.field_key.encrypt(&shared_path.to_string_lossy()))
+        .bind(&old_sha)
+        .bind(now)
+        .bind(now)
+        .bind(now)
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+        let settings = effective(&state, "u").await.unwrap();
+        let first = sync_user(&state, "u", folder.path(), &settings, true)
+            .await
+            .unwrap();
+        assert_eq!(first.synced, 0);
+
+        // Replace the leftover export with a brand-new unrelated audio recording at the same path.
+        std::fs::remove_file(&shared_path).unwrap();
+        make_tone(&state.config.ffmpeg, &shared_path, 880).await;
+        let new_sha = crate::export::auto::file_sha256(&shared_path)
+            .await
+            .unwrap();
+        assert_ne!(new_sha, old_sha);
+        let second = sync_user(&state, "u", folder.path(), &settings, true)
+            .await
+            .unwrap();
+        assert_eq!(second.synced, 1);
+
+        let live_paths: Vec<String> = sqlx::query_scalar(
+            "SELECT storage_path FROM recordings WHERE user_id = 'u' AND deleted_at IS NULL",
+        )
+        .fetch_all(&state.db)
+        .await
+        .unwrap();
+        assert_eq!(live_paths, vec![shared_path.to_string_lossy().into_owned()]);
     }
 }

@@ -299,6 +299,27 @@ test("user settings: titleGenerationPrompt round-trips", async () => {
         unknown
     >;
     expect(body.titleGenerationPrompt).toBe("Name it after the topic");
+
+    const structured = {
+        selectedPrompt: "custom-title-1",
+        customPrompts: [
+            {
+                id: "custom-title-1",
+                name: "Topic tag",
+                prompt: "Write a short label for: {transcription}",
+                createdAt: "2026-12-01T00:00:00.000Z",
+            },
+        ],
+    };
+    const putObj = await api.put("/api/settings/user", {
+        data: { titleGenerationPrompt: structured },
+    });
+    expect(putObj.status()).toBe(200);
+    const bodyObj = (await (await api.get("/api/settings/user")).json()) as Record<
+        string,
+        unknown
+    >;
+    expect(bodyObj.titleGenerationPrompt).toEqual(structured);
     await api.dispose();
 });
 
