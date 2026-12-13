@@ -1145,7 +1145,14 @@ async fn upload_copy_with_limit(
 ) -> Result<(PathBuf, &'static str), AiError> {
     let profile = profiles::resolve(provider, model);
     if provider.name == "Ollama" || profile.upload_codec == profiles::UploadCodec::Wav {
-        let wav_limit = limit_override.unwrap_or(profile.max_bytes);
+        let wav_limit = match limit_override {
+            Some(v) => v,
+            None if std::env::var("WHISPER_MAX_BYTES").is_ok() => {
+                config::number("WHISPER_MAX_BYTES", DEFAULT_MAX_BYTES, 1, MAX_UPLOAD_BYTES)
+                    .unwrap_or(DEFAULT_MAX_BYTES)
+            }
+            None => profile.max_bytes,
+        };
         let wav_path = if mime_for(path) == "audio/wav" {
             path.to_path_buf()
         } else {

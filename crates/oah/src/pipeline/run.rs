@@ -170,9 +170,10 @@ fn parse_payload(raw: &str) -> Step<Payload> {
     }
 
     if provider_id.is_none() {
-        // Explicit compatibility for legacy retry rows whose providerId and model were removed.
+        // Explicit compatibility for legacy retry rows whose providerId was stripped before upgrade
+        // (older retries removed `providerId` while preserving `trigger`/`language` and often `model`).
         let has_legacy_key = obj.contains_key("language") || obj.contains_key("trigger");
-        if !has_legacy_key || model.is_some() {
+        if !has_legacy_key {
             return Err(bad_payload());
         }
     }

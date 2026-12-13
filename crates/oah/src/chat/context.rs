@@ -109,18 +109,26 @@ fn segment_units(rows: &[Value], timing: Timing) -> Vec<Unit> {
     for (index, row) in rows.iter().enumerate() {
         let text = row["text"].as_str().map(str::trim).unwrap_or_default();
         if timing == Timing::Partial && row["timestamp_source"] == "missing" && !text.is_empty() {
-            out.push(Unit {
-                ordinal: out.len() as i64,
-                text: text.to_owned(),
-                speaker: None,
-                start_ms: None,
-                end_ms: None,
-                approximate: false,
-                place: Place::Segments {
-                    first: index,
-                    last: index,
-                },
-            });
+            for line in text.split('\n').map(str::trim).filter(|l| !l.is_empty()) {
+                for (start, end) in line_parts(line) {
+                    let part = slice_utf16(line, start, end).trim().to_owned();
+                    if part.is_empty() {
+                        continue;
+                    }
+                    out.push(Unit {
+                        ordinal: out.len() as i64,
+                        text: part,
+                        speaker: None,
+                        start_ms: None,
+                        end_ms: None,
+                        approximate: false,
+                        place: Place::Segments {
+                            first: index,
+                            last: index,
+                        },
+                    });
+                }
+            }
             continue;
         }
         let (Some(start), Some(end)) = (row["start_ms"].as_i64(), row["end_ms"].as_i64()) else {
@@ -567,4 +575,32 @@ fn bm25(
         score += idf * frequency * (K1 + 1.0) / (frequency + norm);
     }
     score
+}
+
+#[cfg(test)]
+mod partial_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn oversized_untimed_gap_row_splits_into_searchable_units() {
+        let mut big = "今天先回顾一下日常例会安排。".repeat(250);
+        big.push_str("最终决议：下周五正式发布极光版本。");
+        big.push_str(&"后面继续讨论测试计划。".repeat(250));
+        let timeline = json!([
+            { "start_ms": 0, "end_ms": 2000, "text": "开场白", "timestamp_source": "native" },
+            { "start_ms": 2000, "end_ms": 60000, "text": big, "timestamp_source": "missing" }
+        ]);
+        let extracted = units("", Some(&timeline), Timing::Partial);
+        assert!(extracted.len() > 10, "expected oversized gap row to split");
+        let picked = select("极光版本什么时候发布", &extracted, 2_000);
+        assert!(
+            picked.units.iter().any(|u| u.text.contains("极光版本")),
+            "matching passage inside oversized untimed gap row must be found"
+        );
+        assert!(picked.units.iter().all(|u| matches!(
+            u.place,
+            Place::Segments { first: 1, last: 1 } | Place::Segments { first: 0, last: 0 }
+        )));
+    }
 }
