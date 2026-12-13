@@ -10,6 +10,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Fetch the latest transcription and enhancement models when adding or editing a provider, without re-entering a saved API key or updating OpenAudioHub.
 - Automatic lossless merging of consecutive 5-hour Plaud split recordings (`mergePlaudSplitRecordings`, enabled by default in **Settings > Sync**) and optional daily chronological merging of all same-day Plaud recordings (`mergePlaudByDay`). Background syncs hold fresh 5-hour parts for a short settle window before merging, manual syncs flush immediately, and out-of-order or late-arriving parts (late append, late prepend, late bridge, interleaved middle-insert, and already-synced recordings) consolidate in chronological order into one recording. Absorbed secondary database rows are removed cleanly inside the merge transaction, verified desktop auto-exports consolidate without duplicates, and all constituent parts are tracked for deduplication and deletion tombstones.
+- Provider settings distinguish discovered, configured, and verified model capabilities. Custom providers can override the audio protocol and supported chat parameters.
+
+### Changed
+
+- AI requests share per-process upstream limits and respect `Retry-After` when a provider rate-limits requests.
+- The transcription pipeline merges nearby short speech groups to reduce requests and overlaps weak cut points to reduce missed words.
+- Partial timestamps preserve the available timeline and mark gaps where timings are missing. Speaker labels are local to each chunk.
+- Long summaries use token budgets to split the transcript and combine partial notes without exceeding the model's context budget.
+- Oversized Gemini audio uses the Files API through the configured endpoint, with uploaded files cleaned up after use.
+- Failed transcription work folders are retained for seven days by default so runs can be retried.
+
+### Fixed
+
+- OpenAI reasoning models and transcription models receive compatible request parameters, OpenRouter uses separate speech-to-text and audio-chat protocols, and Ask AI reports mid-stream provider errors.
+
+### Removed
+
+- ElevenLabs realtime models are no longer offered for batch transcription.
 
 ## [1.7.1] - 2026-11-21
 
