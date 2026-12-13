@@ -446,10 +446,10 @@ Segments with blank text are dropped first.
   chunk's real end. The end must be after the start in whole milliseconds.
 - Rounding is round-half-to-even.
 
-If a chunk is invalid, the job is `needs_alignment`. If some chunks have usable times,
-the timeline is marked `partial` and each untimed chunk's text gets a `missing` row
-with its original audio bounds, not estimated speech timestamps. If no chunk has
-usable times, only the plain transcript is saved.
+If untimed text remains after overlap deduplication, the job is `needs_alignment`.
+If some chunks have usable times, the timeline is marked `partial` and each remaining
+untimed piece gets a `missing` row with its original audio bounds, not estimated
+speech timestamps. If no chunk has usable times, only the plain transcript is saved.
 
 ### 11.3 Timeline
 
@@ -457,7 +457,9 @@ When any usable times are available:
 
 - Deduplication only runs when adjacent chunks share a planned audio window. The
   longest matching word sequence at the first chunk's tail and second chunk's head
-  is removed from the second chunk, in both the text and the timeline. Timed
+  is removed from the second chunk, unless only that chunk has timings. In that
+  case it is removed from the first chunk instead, preserving the timed copy
+  for subtitles. The same copy is kept in the transcript and the timeline. Timed
   candidates must be in segments touching the overlap window (with a 50 ms
   tolerance); words within a segment are not assigned individual times. A match
   needs at least two distinct words unless both chunks' segment bounds identify
@@ -465,7 +467,8 @@ When any usable times are available:
 - Items from all chunks are sorted by start, then end. If a partially trimmed cue
   extends beyond the overlap, its start is clipped to the overlap end and marked
   normalized. Cues ending inside the overlap keep their timing rather than being
-  collapsed or discarded. Untimed rows keep their original audio bounds.
+  collapsed or discarded. Untimed rows keep their original audio bounds and are
+  omitted if no untimed text remains.
 - Each item has `start_ms`, `end_ms`, `text`, `timestamp_source` (`native`, or
   `normalized` when that item's bounds were corrected), `chunk_index`, and optionally
   `speaker_id` and `timestamp_correction`.

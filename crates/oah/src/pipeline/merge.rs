@@ -137,8 +137,8 @@ pub fn merge(chunks: &[ChunkIn]) -> Merged {
     };
 
     let mut items: Vec<Item> = Vec::new();
-    let mut gaps = Vec::new();
-    let mut pieces = Vec::new();
+    let mut untimed = Vec::new();
+    let mut pieces = Vec::with_capacity(chunks.len());
     let mut previous_boundary: Option<Vec<Item>> = None;
     for (index, chunk) in chunks.iter().enumerate() {
         let found = chunk_items(chunk);
@@ -146,19 +146,22 @@ pub fn merge(chunks: &[ChunkIn]) -> Merged {
         let overlap = index
             .checked_sub(1)
             .and_then(|index| Overlap::between(&chunks[index], chunk));
-        let trim = overlap.map_or(0, |window| {
+        let mut trim = overlap.map_or(0, |window| {
             matching_boundary(
                 previous_boundary.as_deref(),
                 found.as_deref(),
-                chunks[index - 1].result.text.trim(),
+                pieces[index - 1],
                 text,
                 window,
             )
         });
-        text = drop_prefix_words(text, trim);
-        if !text.is_empty() {
-            pieces.push(text);
+        if trim > 0 && previous_boundary.is_none() && found.is_some() {
+            let previous = &mut pieces[index - 1];
+            *previous = drop_suffix_words(previous, trim);
+            trim = 0;
         }
+        text = drop_prefix_words(text, trim);
+        pieces.push(text);
         previous_boundary = found
             .as_ref()
             .map(|items| items[items.len().saturating_sub(BOUNDARY_WORDS)..].to_vec());
@@ -170,15 +173,24 @@ pub fn merge(chunks: &[ChunkIn]) -> Merged {
                     items.extend(found);
                 }
             }
-            None => gaps.push(json!({
-                "start_ms": ms_round(chunk.start_sample as f64 / SAMPLE_RATE * 1000.0),
-                "end_ms": ms_round(chunk.end_sample as f64 / SAMPLE_RATE * 1000.0),
-                "text": text,
-                "chunk_index": chunk.index,
-                "timestamp_source": "missing",
-            })),
+            None => untimed.push(index),
         }
     }
+    let gaps: Vec<_> = untimed
+        .into_iter()
+        .filter(|&index| !pieces[index].is_empty())
+        .map(|index| {
+            let chunk = &chunks[index];
+            json!({
+                "start_ms": ms_round(chunk.start_sample as f64 / SAMPLE_RATE * 1000.0),
+                "end_ms": ms_round(chunk.end_sample as f64 / SAMPLE_RATE * 1000.0),
+                "text": pieces[index],
+                "chunk_index": chunk.index,
+                "timestamp_source": "missing",
+            })
+        })
+        .collect();
+    pieces.retain(|piece| !piece.is_empty());
     let text = pieces.join("\n\n");
     let needs_alignment = !gaps.is_empty();
     if needs_alignment && items.is_empty() {
@@ -373,6 +385,18 @@ fn drop_prefix_words(text: &str, count: usize) -> &str {
     text.split_whitespace().nth(count).map_or("", |word| {
         &text[word.as_ptr() as usize - text.as_ptr() as usize..]
     })
+}
+
+fn drop_suffix_words(text: &str, count: usize) -> &str {
+    let Some(last_removed) = count.checked_sub(1) else {
+        return text;
+    };
+    text.split_whitespace()
+        .rev()
+        .nth(last_removed)
+        .map_or("", |word| {
+            text[..word.as_ptr() as usize - text.as_ptr() as usize].trim_end()
+        })
 }
 
 #[cfg(test)]
@@ -634,6 +658,52 @@ mod tests {
                 })
                 .collect();
             assert_eq!(right, case.right_cues, "{}", case.name);
+        }
+    }
+
+    #[test]
+    fn overlap_keeps_a_timed_copy_when_the_previous_chunk_is_untimed() {
+        let right = stored("same phrase", None, vec![seg(0.0, 0.45, "same phrase")]);
+        for (left_text, transcript, gap, source) in [
+            ("same phrase", "same phrase", None, "native"),
+            (
+                "intro same phrase",
+                "intro\n\nsame phrase",
+                Some("intro"),
+                "partial",
+            ),
+        ] {
+            let left = stored(left_text, None, vec![]);
+            let merged = merge(&[
+                ChunkIn {
+                    index: 0,
+                    start_sample: 0,
+                    end_sample: 32_000,
+                    result: &left,
+                },
+                ChunkIn {
+                    index: 1,
+                    start_sample: 24_000,
+                    end_sample: 56_000,
+                    result: &right,
+                },
+            ]);
+            assert_eq!(merged.transcript.text, transcript);
+            assert_eq!(merged.transcript.segments.len(), 1);
+            assert_eq!(merged.transcript.segments[0].text, "same phrase");
+            assert_eq!(merged.timestamp_source, Some(source));
+            assert_eq!(merged.needs_alignment, gap.is_some());
+            assert_eq!(merged.timeline.len(), 1 + usize::from(gap.is_some()));
+            if let Some(gap) = gap {
+                assert_eq!(merged.timeline[0]["text"], gap);
+                assert_eq!(merged.timeline[0]["timestamp_source"], "missing");
+                assert_eq!(merged.timeline[0]["end_ms"], 2_000);
+            }
+            let timed = merged.timeline.last().unwrap();
+            assert_eq!(timed["text"], "same phrase");
+            assert_eq!(timed["timestamp_source"], "native");
+            assert_eq!(timed["start_ms"], 1_500);
+            assert_eq!(timed["end_ms"], 1_950);
         }
     }
 }
