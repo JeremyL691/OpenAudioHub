@@ -33,14 +33,14 @@ You can turn on **Use for transcription** for only one provider at a time. The s
 | Provider | Base address | Default transcription model | Transcription | Summaries |
 |---|---|---|---|---|
 | OpenAI | `https://api.openai.com/v1` | `whisper-1` | Yes | Yes |
-| Google Gemini | `https://generativelanguage.googleapis.com/v1beta` | `gemini-2.0-flash` | Yes. Audio over 20 MB is automatically compressed with Opus. Base URL override supported. | Yes |
+| Google Gemini | `https://generativelanguage.googleapis.com/v1beta` | `gemini-3.5-transcribe` | Yes. Audio over 20 MB is automatically compressed with Opus. Base URL override supported. | Yes |
 | ElevenLabs | `https://api.elevenlabs.io/v1` | `scribe_v2` | Yes. Audio up to 128 MB. Speaker labels are supported. | No |
 | Groq | `https://api.groq.com/openai/v1` | `whisper-large-v3-turbo` | Yes | Yes |
-| Together AI | `https://api.together.xyz/v1` | `openai/whisper-large-v3` | Yes | Yes |
-| OpenRouter | `https://openrouter.ai/api/v1` | `google/gemini-2.5-flash-lite` | Yes. Sends the audio in a chat request. | Yes |
+| Together AI | `https://api.together.ai/v1` | `openai/whisper-large-v3` | Yes | Yes |
+| OpenRouter | `https://openrouter.ai/api/v1` | `google/gemini-2.5-flash` | Yes. Sends the audio in a chat request. | Yes |
 | SiliconFlow (China) | `https://api.siliconflow.cn/v1` | `FunAudioLLM/SenseVoiceSmall` | Yes | Yes |
 | OpenCode Go | `https://opencode.ai/zen/go/v1` | none | No | Yes |
-| LM Studio | `http://localhost:1234/v1` | none | Yes | Yes |
+| LM Studio | `http://localhost:1234/v1` | none | No | Yes |
 | Ollama | `http://localhost:11434/v1` | none | Yes | Yes |
 | Custom | none | none | Yes | Yes |
 
@@ -79,7 +79,7 @@ If you do not enter a default model, OpenAudioHub uses these:
 - **Transcription:** the preset's transcription model. For a provider with no preset, it uses `whisper-1`.
 - **Summaries and titles:** the default model you entered, unless that model is a transcription model. Then it uses the preset's chat model. Then it uses a model that fits the base address. For a service it does not know, it uses `gpt-4o-mini`.
 
-Models with `whisper`, `asr`, `sensevoice`, `telespeech`, `transcribe`, `scribe`, `parakeet` or `speech` in their names are treated as transcription models.
+Models with `whisper`, `asr`, `sensevoice`, `telespeech`, `transcribe`, `scribe`, `parakeet`, `speech` or `voxtral` in their names are treated as transcription models.
 
 In **Settings → Providers**, add or edit a provider and choose **Fetch latest models** next to the model field. An existing provider uses its saved API key unless you enter a replacement. Fetching adds matching models to the picker for that edit without changing the selected model. To use a fetched model, select it and save.
 
@@ -121,7 +121,7 @@ This option transcribes without an account with an AI service. Summaries still n
 
 LM Studio and Ollama run on your own computer. Their audio and text never leave it.
 
-- **Mac app.** Use `http://localhost:1234/v1` for LM Studio, or `http://localhost:11434/v1` for Ollama. Your Mac is the computer that runs the models, so `localhost` works.
+- **Mac app.** Use `http://localhost:1234/v1` for LM Studio, or `http://localhost:11434/v1` for Ollama. Your Mac is the computer that runs the models, so `localhost` works and the API key can be left empty.
 - **Self-hosted server.** `localhost` means the server container, not your computer. On Docker Desktop for Mac, use `http://host.docker.internal:1234/v1` or `http://host.docker.internal:11434/v1`. On a server, use the address of the machine that runs the model.
 
 Start the model server first. LM Studio needs its local server turned on. Ollama needs to be running.

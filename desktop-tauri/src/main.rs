@@ -47,6 +47,7 @@ fn main() -> ExitCode {
             );
         }
     };
+    files::init_server_logging(&data_dir);
     files::log(&data_dir, "main process started");
     match run(data_dir.clone()) {
         Ok(()) => ExitCode::SUCCESS,

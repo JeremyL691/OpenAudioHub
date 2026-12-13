@@ -757,57 +757,39 @@ impl Drop for TempWorkDir {
     }
 }
 
-async fn remove_existing_import(
-    state: &AppState,
-    user_id: &str,
-    zip_sha: &str,
-    old_rec_id: Option<&str>,
-    old_encrypted_export_path: Option<&str>,
-) {
-    let _folder_guard = crate::local_folder::lock().await;
-    if let Some(enc_path) = old_encrypted_export_path {
-        let plain = state
-            .config
-            .field_key
-            .decrypt(enc_path)
-            .unwrap_or_else(|_| enc_path.to_owned());
-        if !plain.is_empty() {
-            let p = Path::new(&plain);
-            if p.is_file() {
-                let _ = tokio::fs::remove_file(p).await;
+/// Verifies outside the folder lock that an existing ZIP export file is a regular file (without
+/// following symlinks) whose MD5 matches the recorded `expected_md5` and whose metadata stayed
+/// stable across verification. Keeps the descriptor open so its inode identity cannot be recycled.
+async fn verify_zip_export_file(
+    path: &Path,
+    expected_md5: Option<&str>,
+) -> Option<(PathBuf, crate::export::auto::FileSnapshot, std::fs::File)> {
+    let expected = expected_md5
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)?;
+    let path_owned = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        use md5::Digest;
+        use std::io::Read;
+
+        let (mut file, before) = crate::export::auto::open_regular_nofollow(&path_owned).ok()?;
+        let mut hasher = md5::Md5::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut buf).ok()?;
+            if n == 0 {
+                break;
             }
+            hasher.update(&buf[..n]);
         }
-    }
-    if let Some(rec_id) = old_rec_id {
-        if let Ok(Some((storage_type, storage_path))) = sqlx::query_as::<_, (String, String)>(
-            "SELECT storage_type, storage_path FROM recordings WHERE id = ? AND user_id = ?",
-        )
-        .bind(rec_id)
-        .bind(user_id)
-        .fetch_optional(&state.db)
-        .await
-        {
-            let _ = state.storage.delete(&storage_type, &storage_path).await;
-        }
-        let _ = sqlx::query("DELETE FROM transcriptions WHERE recording_id = ?")
-            .bind(rec_id)
-            .execute(&state.db)
-            .await;
-        let _ = sqlx::query("DELETE FROM ai_enhancements WHERE recording_id = ?")
-            .bind(rec_id)
-            .execute(&state.db)
-            .await;
-        let _ = sqlx::query("DELETE FROM recordings WHERE id = ? AND user_id = ?")
-            .bind(rec_id)
-            .bind(user_id)
-            .execute(&state.db)
-            .await;
-    }
-    let _ = sqlx::query("DELETE FROM zip_imports WHERE user_id = ? AND zip_sha256 = ?")
-        .bind(user_id)
-        .bind(zip_sha)
-        .execute(&state.db)
-        .await;
+        let actual = hex::encode(hasher.finalize());
+        let stable = crate::export::auto::file_snapshot_fd(&file).ok()? == before;
+        (actual == expected && stable).then_some((path_owned, before, file))
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -831,25 +813,12 @@ async fn process_zip(
     .await
     .map_err(|e| e.to_string())?;
 
-    if let Some((ref old_rec_id, ref old_export_path)) = existing {
-        match duplicate_action {
-            DuplicateAction::Skip => return Ok(ZipOutcome::Skipped),
-            DuplicateAction::Ask => return Ok(ZipOutcome::AlreadyMerged),
-            DuplicateAction::Replace => {
-                remove_existing_import(
-                    state,
-                    user_id,
-                    &zip_sha,
-                    old_rec_id.as_deref(),
-                    old_export_path.as_deref(),
-                )
-                .await;
-            }
-            DuplicateAction::KeepBoth => {
-                // Keep existing Library recording and exported file intact; create a new copy below.
-            }
-        }
-    }
+    let replacing = match (existing, duplicate_action) {
+        (Some(_), DuplicateAction::Skip) => return Ok(ZipOutcome::Skipped),
+        (Some(_), DuplicateAction::Ask) => return Ok(ZipOutcome::AlreadyMerged),
+        (Some(prev), DuplicateAction::Replace) => Some(prev),
+        _ => None,
+    };
 
     let work_id = ids::new_id();
     let work_dir = state
@@ -998,7 +967,7 @@ async fn process_zip(
     let plaud_file_id = format!("zip-{rec_id}");
     let default_stored_key = format!("{user_id}/{plaud_file_id}.m4a");
     let export_tmp = export_folder.join(format!(".zip-{}.partial", ids::new_id()));
-    if let Err(e) = tokio::fs::copy(&merged_temp, &export_tmp).await {
+    if let Err(e) = crate::export::auto::copy_and_sha256(&merged_temp, &export_tmp).await {
         let _ = tokio::fs::remove_file(&export_tmp).await;
         return Err(format!("Could not write exported file: {e}"));
     }
@@ -1012,22 +981,252 @@ async fn process_zip(
         return Err(e.to_string());
     }
 
-    // 1. Finalize the exported file in the target export folder and insert the DB rows under the folder lock.
+    // For `Replace`, verify the old export file outside the lock before mutating any DB rows or
+    // files on disk so a failure anywhere above leaves the previous import completely intact.
+    let verified_old_export = if let Some((ref old_rec_id, ref old_enc_export)) = replacing {
+        let old_md5: Option<String> = match old_rec_id.as_deref() {
+            Some(rid) => {
+                sqlx::query_scalar("SELECT file_md5 FROM recordings WHERE id = ? AND user_id = ?")
+                    .bind(rid)
+                    .bind(user_id)
+                    .fetch_optional(&state.db)
+                    .await
+                    .map_err(|e| e.to_string())?
+            }
+            None => None,
+        };
+        match old_enc_export.as_deref() {
+            Some(enc) => match state.config.field_key.decrypt(enc) {
+                Ok(plain) if !plain.trim().is_empty() => {
+                    verify_zip_export_file(Path::new(&plain), old_md5.as_deref()).await
+                }
+                _ => None,
+            },
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    // 1. Atomically switch DB rows and finalize the exported file under the folder lock.
     let _folder_guard = crate::local_folder::lock().await;
     let export_stem = strip_m4a_ext(&safe_name(&title, &work_id));
-    let export_dest = unique_path(export_folder, &export_stem, "m4a").await;
-    if let Err(e) = tokio::fs::rename(&export_tmp, &export_dest).await {
-        let _ = tokio::fs::remove_file(&export_tmp).await;
-        if !use_local_folder {
-            let _ = state
-                .storage
-                .delete(state.storage.active_type(), &default_stored_key)
-                .await;
+
+    let cleanup_new_staged = |export_tmp: &Path| {
+        let _ = std::fs::remove_file(export_tmp);
+    };
+
+    let mut tx = match crate::db::begin_write(&state.db).await {
+        Ok(tx) => tx,
+        Err(e) => {
+            cleanup_new_staged(&export_tmp);
+            if !use_local_folder {
+                let _ = state
+                    .storage
+                    .delete(state.storage.active_type(), &default_stored_key)
+                    .await;
+            }
+            return Err(e.to_string());
         }
-        return Err(format!("Could not finalize exported file: {e}"));
+    };
+
+    let old_rec_id_ref = replacing.as_ref().and_then(|(rid, _)| rid.as_deref());
+    let old_storage_row: Option<(String, String)> = match old_rec_id_ref {
+        Some(rid) => match sqlx::query_as(
+            "SELECT storage_type, storage_path FROM recordings WHERE id = ? AND user_id = ?",
+        )
+        .bind(rid)
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        {
+            Ok(row) => row,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                cleanup_new_staged(&export_tmp);
+                if !use_local_folder {
+                    let _ = state
+                        .storage
+                        .delete(state.storage.active_type(), &default_stored_key)
+                        .await;
+                }
+                return Err(e.to_string());
+            }
+        },
+        None => None,
+    };
+
+    let mut excluded_old_ids = std::collections::HashSet::new();
+    if let Some(rid) = old_rec_id_ref {
+        excluded_old_ids.insert(rid);
+    }
+    let excluded_zip_sha = replacing.as_ref().map(|_| zip_sha.as_str());
+    let claimed_after = match crate::export::auto::claimed_paths_except_in(
+        &mut tx,
+        state,
+        user_id,
+        &excluded_old_ids,
+        excluded_zip_sha,
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            cleanup_new_staged(&export_tmp);
+            if !use_local_folder {
+                let _ = state
+                    .storage
+                    .delete(state.storage.active_type(), &default_stored_key)
+                    .await;
+            }
+            return Err(e);
+        }
+    };
+
+    enum ReclaimableOldStorage {
+        Local {
+            path: PathBuf,
+            snap: crate::export::auto::FileSnapshot,
+            file: std::fs::File,
+        },
+        Remote {
+            storage_type: String,
+            storage_path: String,
+        },
     }
 
-    let (storage_type, stored_key) = if use_local_folder {
+    // Independently prove inside the transaction that the replaced recording's stored audio object
+    // is not referenced by any other live recording (by `(storage_type, storage_path)`, resolved
+    // local path, file identity, or `claimed_after`). When exclusivity cannot be proven, keep it.
+    let reclaimable_old_storage = if let (Some(old_rid), Some((old_st, old_sp))) =
+        (old_rec_id_ref, old_storage_row)
+        && old_st != "local_folder"
+    {
+        let shared_by_storage_key: bool = sqlx::query_scalar(
+            "SELECT EXISTS ( \
+                SELECT 1 FROM recordings \
+                WHERE deleted_at IS NULL AND id != ? AND storage_type = ? AND storage_path = ? \
+             )",
+        )
+        .bind(old_rid)
+        .bind(&old_st)
+        .bind(&old_sp)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap_or(true);
+        if shared_by_storage_key {
+            None
+        } else {
+            match state.storage.local_path(&old_st, &old_sp) {
+                Ok(Some(local_path)) => {
+                    if let Ok((file, snap)) =
+                        crate::export::auto::open_regular_nofollow(&local_path)
+                        && !claimed_after.contains_identity(&local_path, snap.identity)
+                    {
+                        let local_key = crate::export::auto::canonical_target_key(&local_path);
+                        let other_local_folders: Result<Vec<String>, sqlx::Error> =
+                            sqlx::query_scalar(
+                                "SELECT storage_path FROM recordings \
+                                 WHERE deleted_at IS NULL AND id != ? AND storage_type = 'local_folder'",
+                            )
+                            .bind(old_rid)
+                            .fetch_all(&mut *tx)
+                            .await;
+                        let shared_local_folder = match other_local_folders {
+                            Ok(paths) => paths.iter().any(|p| {
+                                let trimmed = p.trim();
+                                if trimmed.is_empty() {
+                                    return false;
+                                }
+                                let other = Path::new(trimmed);
+                                crate::export::auto::canonical_target_key(other) == local_key
+                                    || crate::export::auto::file_identity_nofollow(other)
+                                        == Some(snap.identity)
+                            }),
+                            Err(_) => true,
+                        };
+                        (!shared_local_folder).then_some(ReclaimableOldStorage::Local {
+                            path: local_path,
+                            snap,
+                            file,
+                        })
+                    } else {
+                        None
+                    }
+                }
+                Ok(None) => Some(ReclaimableOldStorage::Remote {
+                    storage_type: old_st,
+                    storage_path: old_sp,
+                }),
+                Err(_) => None,
+            }
+        }
+    } else {
+        None
+    };
+
+    let reclaimable_old = verified_old_export.as_ref().and_then(|(p, snap, file)| {
+        (!claimed_after.contains_identity(p, snap.identity)
+            && crate::export::auto::verified_file_unchanged(p, file, *snap))
+        .then_some((p.clone(), *snap))
+    });
+
+    let reuse_old_slot = reclaimable_old.as_ref().and_then(|(old_p, old_snap)| {
+        let same_folder = crate::local_folder::is_in_folder(old_p, export_folder);
+        let is_m4a = old_p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("m4a"));
+        let stem_matches = old_p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| is_numbered(s, &export_stem));
+        (same_folder && is_m4a && stem_matches).then_some((old_p.clone(), *old_snap))
+    });
+
+    let mut created_new_export: Option<PathBuf> = None;
+    let mut swapped_backup: Option<(PathBuf, PathBuf, Option<crate::export::auto::FileSnapshot>)> =
+        None;
+    let mut export_dest = if let Some((old_p, _)) = &reuse_old_slot {
+        old_p.clone()
+    } else {
+        let mut avoid = claimed_after.keys.clone();
+        if let Some((_, Some(old_enc))) = replacing.as_ref()
+            && let Ok(plain) = state.config.field_key.decrypt(old_enc)
+            && !plain.trim().is_empty()
+        {
+            avoid.insert(crate::export::auto::canonical_target_key(Path::new(&plain)));
+        }
+        match crate::export::auto::publish_unique_no_overwrite(
+            &export_tmp,
+            export_folder,
+            &export_stem,
+            "m4a",
+            None,
+            &avoid,
+        )
+        .await
+        {
+            Ok(dest) => {
+                created_new_export = Some(dest.clone());
+                dest
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                cleanup_new_staged(&export_tmp);
+                if !use_local_folder {
+                    let _ = state
+                        .storage
+                        .delete(state.storage.active_type(), &default_stored_key)
+                        .await;
+                }
+                return Err(format!("Could not finalize exported file: {e}"));
+            }
+        }
+    };
+
+    let (storage_type, mut stored_key) = if use_local_folder {
         ("local_folder", export_dest.to_string_lossy().into_owned())
     } else {
         (state.storage.active_type(), default_stored_key)
@@ -1045,83 +1244,252 @@ async fn process_zip(
         .field_key
         .encrypt(&export_dest.to_string_lossy());
 
-    let mut tx = match crate::db::begin_write(&state.db).await {
-        Ok(tx) => tx,
-        Err(e) => {
-            if !use_local_folder {
-                let _ = state.storage.delete(storage_type, &stored_key).await;
-            }
-            let _ = tokio::fs::remove_file(&export_dest).await;
-            return Err(e.to_string());
+    let db_ops: Result<(), sqlx::Error> = async {
+        if let Some(old_rid) = old_rec_id_ref {
+            sqlx::query("DELETE FROM transcriptions WHERE recording_id = ?")
+                .bind(old_rid)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM ai_enhancements WHERE recording_id = ?")
+                .bind(old_rid)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM recordings WHERE id = ? AND user_id = ?")
+                .bind(old_rid)
+                .bind(user_id)
+                .execute(&mut *tx)
+                .await?;
         }
-    };
-    let insert_rec = sqlx::query(
-        "INSERT INTO recordings (id, user_id, device_sn, plaud_file_id, filename, duration, start_time, \
-         end_time, filesize, file_md5, storage_type, storage_path, downloaded_at, plaud_version, is_trash, \
-         waveform_peaks, created_at, updated_at, title_source, auto_export_eligible) \
-         VALUES (?, ?, 'local', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '1', 0, ?, ?, ?, ?, 0)",
-    )
-    .bind(&rec_id)
-    .bind(user_id)
-    .bind(&plaud_file_id)
-    .bind(&encrypted_title)
-    .bind(out_probe.duration_ms)
-    .bind(start_ms)
-    .bind(start_ms + out_probe.duration_ms)
-    .bind(filesize)
-    .bind(&file_md5)
-    .bind(storage_type)
-    .bind(&stored_key)
-    .bind(now)
-    .bind(peaks.as_deref())
-    .bind(now)
-    .bind(now)
-    .bind(title_source)
-    .execute(&mut *tx)
+        sqlx::query(
+            "INSERT INTO recordings (id, user_id, device_sn, plaud_file_id, filename, duration, start_time, \
+             end_time, filesize, file_md5, storage_type, storage_path, downloaded_at, plaud_version, is_trash, \
+             waveform_peaks, created_at, updated_at, title_source, auto_export_eligible) \
+             VALUES (?, ?, 'local', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '1', 0, ?, ?, ?, ?, 0)",
+        )
+        .bind(&rec_id)
+        .bind(user_id)
+        .bind(&plaud_file_id)
+        .bind(&encrypted_title)
+        .bind(out_probe.duration_ms)
+        .bind(start_ms)
+        .bind(start_ms + out_probe.duration_ms)
+        .bind(filesize)
+        .bind(&file_md5)
+        .bind(storage_type)
+        .bind(&stored_key)
+        .bind(now)
+        .bind(peaks.as_deref())
+        .bind(now)
+        .bind(now)
+        .bind(title_source)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO zip_imports (id, user_id, zip_sha256, zip_filename, recording_id, export_path, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(user_id, zip_sha256) DO UPDATE SET \
+                recording_id = excluded.recording_id, \
+                export_path = excluded.export_path, \
+                created_at = excluded.created_at",
+        )
+        .bind(ids::new_id())
+        .bind(user_id)
+        .bind(&zip_sha)
+        .bind(&zip_filename)
+        .bind(&rec_id)
+        .bind(&encrypted_export_path)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        Ok(())
+    }
     .await;
 
-    if let Err(e) = insert_rec {
+    if let Err(e) = db_ops {
         let _ = tx.rollback().await;
+        cleanup_new_staged(&export_tmp);
+        if let Some(ref created) = created_new_export {
+            let _ = tokio::fs::remove_file(created).await;
+        }
         if !use_local_folder {
             let _ = state.storage.delete(storage_type, &stored_key).await;
         }
-        let _ = tokio::fs::remove_file(&export_dest).await;
         return Err(e.to_string());
     }
 
-    let insert_imp = sqlx::query(
-        "INSERT INTO zip_imports (id, user_id, zip_sha256, zip_filename, recording_id, export_path, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?) \
-         ON CONFLICT(user_id, zip_sha256) DO UPDATE SET \
-            recording_id = excluded.recording_id, \
-            export_path = excluded.export_path, \
-            created_at = excluded.created_at",
-    )
-    .bind(ids::new_id())
-    .bind(user_id)
-    .bind(&zip_sha)
-    .bind(&zip_filename)
-    .bind(&rec_id)
-    .bind(&encrypted_export_path)
-    .bind(now)
-    .execute(&mut *tx)
-    .await;
-
-    if let Err(e) = insert_imp {
-        let _ = tx.rollback().await;
-        if !use_local_folder {
-            let _ = state.storage.delete(storage_type, &stored_key).await;
+    if let Some((old_p, old_snap)) = &reuse_old_slot {
+        let still_unchanged = verified_old_export
+            .as_ref()
+            .is_some_and(|(_, _, old_file)| {
+                crate::export::auto::verified_file_unchanged(old_p, old_file, *old_snap)
+            });
+        if !still_unchanged {
+            // Original file changed in place after verification: keep it untouched and publish
+            // under a fresh non-clashing filename before committing the DB transaction.
+            let mut avoid = claimed_after.keys.clone();
+            avoid.insert(crate::export::auto::canonical_target_key(old_p));
+            let fallback_dest = match crate::export::auto::publish_unique_no_overwrite(
+                &export_tmp,
+                export_folder,
+                &export_stem,
+                "m4a",
+                None,
+                &avoid,
+            )
+            .await
+            {
+                Ok(dest) => dest,
+                Err(e) => {
+                    let _ = tx.rollback().await;
+                    cleanup_new_staged(&export_tmp);
+                    if !use_local_folder {
+                        let _ = state.storage.delete(storage_type, &stored_key).await;
+                    }
+                    return Err(format!("Could not finalize exported file: {e}"));
+                }
+            };
+            let fallback_str = fallback_dest.to_string_lossy().into_owned();
+            let update_res: Result<(), sqlx::Error> = async {
+                sqlx::query(
+                    "UPDATE zip_imports SET export_path = ? WHERE user_id = ? AND zip_sha256 = ?",
+                )
+                .bind(state.config.field_key.encrypt(&fallback_str))
+                .bind(user_id)
+                .bind(&zip_sha)
+                .execute(&mut *tx)
+                .await?;
+                if use_local_folder {
+                    sqlx::query(
+                        "UPDATE recordings SET storage_path = ? WHERE id = ? AND user_id = ?",
+                    )
+                    .bind(&fallback_str)
+                    .bind(&rec_id)
+                    .bind(user_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(e) = update_res {
+                let _ = tokio::fs::remove_file(&fallback_dest).await;
+                let _ = tx.rollback().await;
+                if !use_local_folder {
+                    let _ = state.storage.delete(storage_type, &stored_key).await;
+                }
+                return Err(e.to_string());
+            }
+            if use_local_folder {
+                stored_key = fallback_str;
+            }
+            created_new_export = Some(fallback_dest.clone());
+            export_dest = fallback_dest;
+        } else {
+            let backup = export_folder.join(format!(".zip-backup-{}.partial", ids::new_id()));
+            if let Err(e) = tokio::fs::rename(old_p, &backup).await {
+                let _ = tx.rollback().await;
+                cleanup_new_staged(&export_tmp);
+                if !use_local_folder {
+                    let _ = state.storage.delete(storage_type, &stored_key).await;
+                }
+                return Err(format!("Could not stage backup of existing export: {e}"));
+            }
+            if let Err(e) =
+                crate::export::auto::publish_no_overwrite(&export_tmp, &export_dest).await
+            {
+                if let Err(re) =
+                    crate::export::auto::restore_backup_no_overwrite(&backup, old_p).await
+                {
+                    tracing::warn!(
+                        backup = %backup.display(),
+                        target = %old_p.display(),
+                        error = %re,
+                        "could not restore zip export backup without overwriting"
+                    );
+                }
+                let _ = tx.rollback().await;
+                cleanup_new_staged(&export_tmp);
+                if !use_local_folder {
+                    let _ = state.storage.delete(storage_type, &stored_key).await;
+                }
+                return Err(format!("Could not finalize replaced export: {e}"));
+            }
+            let published_snap = crate::export::auto::file_snapshot_nofollow(&export_dest);
+            swapped_backup = Some((backup, old_p.clone(), published_snap));
         }
-        let _ = tokio::fs::remove_file(&export_dest).await;
-        return Err(e.to_string());
     }
 
     if let Err(e) = tx.commit().await {
+        if let Some((backup, orig, published_snap)) = swapped_backup {
+            if published_snap.is_some()
+                && crate::export::auto::file_snapshot_nofollow(&export_dest) == published_snap
+            {
+                let _ = tokio::fs::remove_file(&export_dest).await;
+            }
+            if let Err(re) = crate::export::auto::restore_backup_no_overwrite(&backup, &orig).await
+            {
+                tracing::warn!(
+                    backup = %backup.display(),
+                    target = %orig.display(),
+                    error = %re,
+                    "could not restore zip export backup after commit failure without overwriting"
+                );
+            }
+        } else if let Some(ref created) = created_new_export {
+            let _ = tokio::fs::remove_file(created).await;
+        }
+        cleanup_new_staged(&export_tmp);
         if !use_local_folder {
             let _ = state.storage.delete(storage_type, &stored_key).await;
         }
-        let _ = tokio::fs::remove_file(&export_dest).await;
         return Err(e.to_string());
+    }
+
+    crate::export::auto::clear_hidden_flag(&export_dest);
+
+    // Reclaim exclusively owned old objects only after the DB transaction has committed.
+    if let Some((backup, _, _)) = swapped_backup {
+        let _ = tokio::fs::remove_file(&backup).await;
+    } else if let Some((old_p, old_snap)) = reclaimable_old
+        && !crate::export::auto::same_file_identity_or_key(&old_p, &export_dest)
+        && verified_old_export
+            .as_ref()
+            .is_some_and(|(_, _, old_file)| {
+                crate::export::auto::verified_file_unchanged(&old_p, old_file, old_snap)
+            })
+    {
+        let _ = tokio::fs::remove_file(&old_p).await;
+    }
+    drop(verified_old_export);
+    if let Some(old_storage) = reclaimable_old_storage {
+        match old_storage {
+            ReclaimableOldStorage::Local { path, snap, file } => {
+                let same_as_new_storage = state
+                    .storage
+                    .local_path(storage_type, &stored_key)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|new_p| {
+                        crate::export::auto::same_file_identity_or_key(&path, &new_p)
+                    });
+                if !same_as_new_storage
+                    && !crate::export::auto::same_file_identity_or_key(&path, &export_dest)
+                    && crate::export::auto::verified_file_unchanged(&path, &file, snap)
+                {
+                    let _ = tokio::fs::remove_file(&path).await;
+                }
+                drop(file);
+            }
+            ReclaimableOldStorage::Remote {
+                storage_type: old_st,
+                storage_path: old_sp,
+            } => {
+                if !(old_st == storage_type && old_sp == stored_key) {
+                    let _ = state.storage.delete(&old_st, &old_sp).await;
+                }
+            }
+        }
     }
     drop(_folder_guard);
 
@@ -1826,8 +2194,22 @@ pub async fn rename_ai_exports(
     export_folder: &Path,
 ) -> Result<(), String> {
     let _folder_guard = crate::local_folder::lock().await;
-    let rows: Vec<(String, String, i64, String, String, String, String)> = sqlx::query_as(
-        "SELECT i.id, i.export_path, r.start_time, r.filename, r.id, r.storage_type, r.storage_path \
+    #[derive(sqlx::FromRow)]
+    struct ZipAiRenameRow {
+        import_id: String,
+        zip_sha256: String,
+        export_path: String,
+        start_time: i64,
+        filename: String,
+        rec_id: String,
+        storage_type: String,
+        storage_path: String,
+        file_md5: String,
+    }
+
+    let rows: Vec<ZipAiRenameRow> = sqlx::query_as(
+        "SELECT i.id AS import_id, i.zip_sha256, i.export_path, r.start_time, r.filename, \
+         r.id AS rec_id, r.storage_type, r.storage_path, r.file_md5 \
          FROM zip_imports i \
          JOIN recordings r ON r.id = i.recording_id \
          WHERE i.user_id = ? AND r.deleted_at IS NULL AND r.title_source = 'ai' AND i.export_path IS NOT NULL",
@@ -1837,15 +2219,17 @@ pub async fn rename_ai_exports(
     .await
     .map_err(|e| e.to_string())?;
 
-    for (
+    for ZipAiRenameRow {
         import_id,
-        encrypted_path,
-        start_ms,
-        encrypted_title,
+        zip_sha256: zip_sha,
+        export_path: encrypted_path,
+        start_time: start_ms,
+        filename: encrypted_title,
         rec_id,
-        rec_storage_type,
-        rec_storage_path,
-    ) in rows
+        storage_type: rec_storage_type,
+        storage_path: rec_storage_path,
+        file_md5: rec_md5,
+    } in rows
     {
         let Ok(stored_path) = state.config.field_key.decrypt(&encrypted_path) else {
             continue;
@@ -1854,9 +2238,11 @@ pub async fn rename_ai_exports(
             continue;
         }
         let path = PathBuf::from(&stored_path);
-        if !path.exists() {
+        let Some((_verified_path, old_snap, old_file)) =
+            verify_zip_export_file(&path, Some(&rec_md5)).await
+        else {
             continue;
-        }
+        };
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()).map(str::to_owned) else {
             continue;
         };
@@ -1874,12 +2260,34 @@ pub async fn rename_ai_exports(
             continue;
         }
         let parent = path.parent().unwrap_or(export_folder);
-        let dest = unique_path(parent, &desired, "m4a").await;
-        let old_norm = crate::local_folder::normalize_path(&path);
-        let rec_norm = crate::local_folder::normalize_path(Path::new(&rec_storage_path));
-        if tokio::fs::rename(&path, &dest).await.is_err() {
+        let excluded = std::collections::HashSet::from([rec_id.as_str()]);
+        let claimed = crate::export::auto::claimed_paths_except(
+            &state.db,
+            state,
+            user_id,
+            &excluded,
+            Some(&zip_sha),
+        )
+        .await?;
+        if claimed.contains_identity(&path, old_snap.identity)
+            || !crate::export::auto::verified_file_unchanged(&path, &old_file, old_snap)
+        {
             continue;
         }
+        let old_norm = crate::local_folder::normalize_path(&path);
+        let rec_norm = crate::local_folder::normalize_path(Path::new(&rec_storage_path));
+        let Ok(dest) = crate::export::auto::publish_unique_no_overwrite(
+            &path,
+            parent,
+            &desired,
+            "m4a",
+            None,
+            &claimed.keys,
+        )
+        .await
+        else {
+            continue;
+        };
         let dest_str = dest.to_string_lossy().into_owned();
         sqlx::query("UPDATE zip_imports SET export_path = ? WHERE id = ?")
             .bind(state.config.field_key.encrypt(&dest_str))
@@ -1986,22 +2394,6 @@ fn escape_windows_reserved(name: &str) -> String {
         format!("_{name}")
     } else {
         name.to_owned()
-    }
-}
-
-async fn unique_path(folder: &Path, stem: &str, ext: &str) -> PathBuf {
-    let mut n = 1;
-    loop {
-        let name = if n == 1 {
-            format!("{stem}.{ext}")
-        } else {
-            format!("{stem} ({n}).{ext}")
-        };
-        let path = folder.join(name);
-        if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
-            return path;
-        }
-        n += 1;
     }
 }
 
@@ -2476,6 +2868,232 @@ Rec_2026-10-29_12-00-00_to_13-00-00_UTC-0700.m4a | file +0.000s | 2026-10-29T19:
         assert_eq!(r3.merged, 0);
         assert_eq!(r3.errors.len(), 1);
         assert!(r3.errors[0].contains("has no readable audio"));
+    }
+
+    #[tokio::test]
+    async fn replace_preserves_old_import_on_failure_and_leaves_shared_export_untouched() {
+        let watch_dir = tempfile::tempdir().unwrap();
+        let export_dir = tempfile::tempdir().unwrap();
+        let (state, work) = desktop_state(json!({
+            "zipAutoMerge": true,
+            "zipWatchFolder": watch_dir.path().to_string_lossy(),
+            "zipExportFolder": export_dir.path().to_string_lossy(),
+            "zipTitleMode": "original",
+            "zipDeleteAfterMerge": false,
+        }))
+        .await;
+
+        let seg1 = work.path().join("s1.m4a");
+        let seg2 = work.path().join("s2.m4a");
+        make_m4a_tone(&state.config.ffmpeg, &seg1, 440).await;
+        make_m4a_tone(&state.config.ffmpeg, &seg2, 660).await;
+        let b1 = std::fs::read(&seg1).unwrap();
+        let b2 = std::fs::read(&seg2).unwrap();
+        let zip_path = watch_dir.path().join("Replace_Check.zip");
+        write_test_zip(
+            &zip_path,
+            &[
+                ("Rec_2026-11-09_10-00-00_to_10-15-00_UTC-0800.m4a", &b1),
+                ("Rec_2026-11-09_10-15-00_to_10-30-00_UTC-0800.m4a", &b2),
+            ],
+        );
+
+        let settings = effective(&state, "u").await.unwrap();
+        let first = scan_user(&state, "u", watch_dir.path(), &settings)
+            .await
+            .unwrap();
+        assert_eq!(first.merged, 1);
+
+        let old_rec_id: String =
+            sqlx::query_scalar("SELECT recording_id FROM zip_imports WHERE user_id = 'u'")
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+        let exported = export_dir
+            .path()
+            .join("2026-11-09_10-00-00_to_10-30-00.m4a");
+        assert!(exported.exists());
+        let old_bytes = std::fs::read(&exported).unwrap();
+
+        // Attach a transcript and summary to the existing recording so we prove a failed replace
+        // never wipes prior user data.
+        sqlx::query(
+            "INSERT INTO transcriptions (id, recording_id, user_id, text, transcription_type, provider, model, source, created_at) \
+             VALUES ('tr-keep', ?, 'u', 'keep me', 'server', 'Custom', 'm', 'openaudiohub', 1)",
+        )
+        .bind(&old_rec_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO ai_enhancements (id, recording_id, user_id, prompt_id, summary, provider, model, created_at) \
+             VALUES ('sum-keep', ?, 'u', 'general', 'summary keep', 'Custom', 'm', 1)",
+        )
+        .bind(&old_rec_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+        // Force failure during replacement merge by using a broken ffmpeg path.
+        let mut broken_cfg = state.config.clone();
+        broken_cfg.ffmpeg = "/nonexistent-oah-ffmpeg".into();
+        let broken_state = AppState::new(broken_cfg, state.db.clone());
+        let failed = scan_user_with_options(
+            &broken_state,
+            "u",
+            watch_dir.path(),
+            &settings,
+            true,
+            DuplicateAction::Replace,
+            Some(&["Replace_Check.zip".to_owned()]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(failed.merged, 0);
+        assert_eq!(failed.errors.len(), 1);
+
+        // Old recording, transcript, summary, and export file must all remain intact.
+        let surviving_id: String =
+            sqlx::query_scalar("SELECT recording_id FROM zip_imports WHERE user_id = 'u'")
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+        assert_eq!(surviving_id, old_rec_id);
+        let tr_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM transcriptions WHERE recording_id = ?")
+                .bind(&old_rec_id)
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+        assert_eq!(tr_count, 1);
+        let sum_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM ai_enhancements WHERE recording_id = ?")
+                .bind(&old_rec_id)
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+        assert_eq!(sum_count, 1);
+        assert_eq!(std::fs::read(&exported).unwrap(), old_bytes);
+
+        // When another recording claims the exact same export path, a succeeding Replace must
+        // preserve that shared file untouched and write the replacement to a fresh `(2)` path.
+        sqlx::query(
+            "INSERT INTO recordings (id, user_id, device_sn, plaud_file_id, filename, duration, start_time, end_time, \
+             filesize, file_md5, storage_type, storage_path, downloaded_at, plaud_version, is_trash, created_at, \
+             updated_at, title_source, auto_export_eligible) \
+             VALUES ('other-rec', 'u', 'local', 'other-rec', ?, 1000, 1, 2, 10, '', 'local_folder', ?, 0, '1', 0, 1, 1, 'original', 0)",
+        )
+        .bind(state.config.field_key.encrypt("Shared"))
+        .bind(exported.to_string_lossy().as_ref())
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+        let replaced = scan_user_with_options(
+            &state,
+            "u",
+            watch_dir.path(),
+            &settings,
+            true,
+            DuplicateAction::Replace,
+            Some(&["Replace_Check.zip".to_owned()]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(replaced.merged, 1);
+        assert_eq!(std::fs::read(&exported).unwrap(), old_bytes);
+        assert!(
+            export_dir
+                .path()
+                .join("2026-11-09_10-00-00_to_10-30-00 (2).m4a")
+                .exists()
+        );
+    }
+
+    #[tokio::test]
+    async fn replace_preserves_old_local_storage_when_claimed_by_other_local_folder_row() {
+        let watch_dir = tempfile::tempdir().unwrap();
+        let export_dir = tempfile::tempdir().unwrap();
+        let (state, work) = desktop_state(json!({
+            "zipAutoMerge": true,
+            "zipWatchFolder": watch_dir.path().to_string_lossy(),
+            "zipExportFolder": export_dir.path().to_string_lossy(),
+            "zipTitleMode": "original",
+            "zipDeleteAfterMerge": false,
+        }))
+        .await;
+
+        let seg1 = work.path().join("s1.m4a");
+        make_m4a_tone(&state.config.ffmpeg, &seg1, 440).await;
+        let b1 = std::fs::read(&seg1).unwrap();
+        let zip_path = watch_dir.path().join("Storage_Shared.zip");
+        write_test_zip(
+            &zip_path,
+            &[("Rec_2026-11-10_08-00-00_to_08-15-00_UTC-0800.m4a", &b1)],
+        );
+
+        let settings = effective(&state, "u").await.unwrap();
+        let first = scan_user(&state, "u", watch_dir.path(), &settings)
+            .await
+            .unwrap();
+        assert_eq!(first.merged, 1);
+
+        let (old_rec_id, old_storage_type, old_storage_path): (String, String, String) =
+            sqlx::query_as(
+                "SELECT r.id, r.storage_type, r.storage_path \
+                 FROM zip_imports i JOIN recordings r ON r.id = i.recording_id \
+                 WHERE i.user_id = 'u'",
+            )
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        assert_eq!(old_storage_type, "local");
+        let old_local_file = state
+            .storage
+            .local_path(&old_storage_type, &old_storage_path)
+            .unwrap()
+            .expect("local storage path");
+        assert!(old_local_file.exists());
+        let old_storage_bytes = std::fs::read(&old_local_file).unwrap();
+
+        // Another live recording references the old ZIP's local storage file via `local_folder`.
+        sqlx::query(
+            "INSERT INTO recordings (id, user_id, device_sn, plaud_file_id, filename, duration, start_time, end_time, \
+             filesize, file_md5, storage_type, storage_path, downloaded_at, plaud_version, is_trash, created_at, \
+             updated_at, title_source, auto_export_eligible) \
+             VALUES ('live-ref-rec', 'u', 'local', 'live-ref-rec', ?, 1000, 1, 2, 10, '', 'local_folder', ?, 0, '1', 0, 1, 1, 'original', 0)",
+        )
+        .bind(state.config.field_key.encrypt("External Local Ref"))
+        .bind(old_local_file.to_string_lossy().as_ref())
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+        let replaced = scan_user_with_options(
+            &state,
+            "u",
+            watch_dir.path(),
+            &settings,
+            true,
+            DuplicateAction::Replace,
+            Some(&["Storage_Shared.zip".to_owned()]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(replaced.merged, 1);
+        assert!(replaced.errors.is_empty(), "errors: {:?}", replaced.errors);
+
+        let new_rec_id: String =
+            sqlx::query_scalar("SELECT recording_id FROM zip_imports WHERE user_id = 'u'")
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+        assert_ne!(new_rec_id, old_rec_id);
+        assert!(
+            old_local_file.exists(),
+            "old ZIP local storage file referenced by another live local_folder row must not be deleted"
+        );
+        assert_eq!(std::fs::read(&old_local_file).unwrap(), old_storage_bytes);
     }
 
     fn filetime_minus_5s() -> SystemTime {

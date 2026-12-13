@@ -3,13 +3,16 @@ import { randomUUID } from "node:crypto";
 import { configureAccount, fakeAiBaseUrl, fakeAiControl, newUserContext, uploadRecording } from "../helpers/api";
 
 /** A fresh account with a transcribed recording, so the chat has something to answer from. */
-async function preparedAccount(browser: Browser): Promise<{ page: Page; id: string; dispose(): Promise<void> }> {
+async function preparedAccount(
+    browser: Browser,
+    provider = "Custom",
+): Promise<{ page: Page; id: string; dispose(): Promise<void> }> {
     const api = await newUserContext(`chat-ui-${randomUUID().slice(0, 8)}`);
     // Onboarding must be finished, or every page redirects to the tour.
     await configureAccount(api);
     const created = await api.post("/api/settings/ai/providers", {
         data: {
-            provider: "Custom",
+            provider,
             apiKey: randomUUID(),
             baseUrl: fakeAiBaseUrl,
             defaultModel: "fake-chat-1",
@@ -113,7 +116,7 @@ test("a recording without a transcript explains what to do first", async ({ brow
 });
 
 test("the model menu offers the thinking levels a known model takes", async ({ browser }) => {
-    const account = await preparedAccount(browser);
+    const account = await preparedAccount(browser, "OpenAI");
     try {
         await account.page.setViewportSize({ width: 1440, height: 900 });
         await account.page.goto(`/recordings/${account.id}`);
@@ -124,10 +127,18 @@ test("the model menu offers the thinking levels a known model takes", async ({ b
         await expect(account.page.getByText("This model's thinking levels are unknown, so none is sent.")).toBeVisible();
         await expect(account.page.getByRole("radiogroup", { name: "Thinking level" })).toHaveCount(0);
 
-        // A typed model id is used as is. This family's levels are known.
+        // Non-reasoning models such as deepseek-chat do not accept thinking levels.
         await account.page.getByRole("combobox", { name: "Model" }).fill("deepseek-chat");
         await account.page.getByRole("option", { name: "Use deepseek-chat" }).click();
         await expect(picker).toContainText("deepseek-chat");
+        await picker.click();
+        await expect(account.page.getByRole("radiogroup", { name: "Thinking level" })).toHaveCount(0);
+
+        // Switch to the OpenAI provider and pick a verified reasoning model.
+        await account.page.getByRole("option", { name: "OpenAI", exact: true }).click();
+        await account.page.getByRole("combobox", { name: "Model" }).fill("gpt-5-mini");
+        await account.page.getByRole("option", { name: "Use gpt-5-mini" }).click();
+        await expect(picker).toContainText("gpt-5-mini");
         await picker.click();
         const levels = account.page.getByRole("radiogroup", { name: "Thinking level" });
         await expect(levels).toBeVisible();
@@ -143,7 +154,7 @@ test("the model menu offers the thinking levels a known model takes", async ({ b
         // The choice is remembered for this recording.
         await account.page.reload();
         await account.page.getByTestId("recording-ask-ai").click();
-        await expect(account.page.getByTestId("chat-model-picker")).toContainText("deepseek-chat");
+        await expect(account.page.getByTestId("chat-model-picker")).toContainText("gpt-5-mini");
         await expect(account.page.getByTestId("chat-model-picker")).toContainText("High");
     } finally {
         await account.dispose();

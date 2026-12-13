@@ -20,8 +20,207 @@ pub fn data_dir() -> PathBuf {
     home.join("Library/Application Support/OpenAudioHub")
 }
 
-/// `main.log` is moved to `main.log.1` once it reaches this size; the older copy is replaced.
+/// `main.log` and `server.log` rotate to `.1` once they reach this size; the older copy is replaced.
 const LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
+
+/// Opens a private append-only regular log file owned by the current user with no symlinks,
+/// no hardlinks, and mode `0600` enforced on both new and pre-existing files.
+fn open_private_log_file(path: &Path) -> std::io::Result<(std::fs::File, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        let fd = file.as_raw_fd();
+        // SAFETY: `fd` is owned by `file` and `st` is initialized by `libc::fstat`.
+        let (is_reg, uid, nlink, len) = unsafe {
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::fstat(fd, &mut st) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            (
+                (st.st_mode & libc::S_IFMT) == libc::S_IFREG,
+                st.st_uid,
+                st.st_nlink,
+                st.st_size.max(0) as u64,
+            )
+        };
+        // SAFETY: `geteuid` has no preconditions.
+        let expected_uid = unsafe { libc::geteuid() };
+        if !is_reg || uid != expected_uid || nlink != 1 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing unsafe log file target",
+            ));
+        }
+        // Tighten pre-existing wider permissions (e.g. 0644) to 0600 on the verified descriptor.
+        // SAFETY: `fd` is an open regular file owned by this user.
+        if unsafe { libc::fchmod(fd, 0o600) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok((file, len))
+    }
+    #[cfg(not(unix))]
+    {
+        if let Ok(sym) = std::fs::symlink_metadata(path)
+            && (sym.file_type().is_symlink() || !sym.is_file())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing unsafe log file target",
+            ));
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing unsafe log file target",
+            ));
+        }
+        Ok((file, meta.len()))
+    }
+}
+
+/// Size-capped rotating writer for `server.log` used by the embedded server's `tracing` subscriber.
+struct RotatingFileState {
+    path: PathBuf,
+    backup: PathBuf,
+    max_bytes: u64,
+    file: Option<std::fs::File>,
+    len: u64,
+}
+
+impl RotatingFileState {
+    fn new(path: PathBuf, max_bytes: u64) -> Self {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "server.log".to_owned());
+        let backup = path.with_file_name(format!("{name}.1"));
+        Self {
+            path,
+            backup,
+            max_bytes,
+            file: None,
+            len: 0,
+        }
+    }
+
+    fn open_append(&mut self) -> Option<&mut std::fs::File> {
+        if self.file.is_none() {
+            let (file, len) = open_private_log_file(&self.path).ok()?;
+            self.len = len;
+            self.file = Some(file);
+        }
+        self.file.as_mut()
+    }
+
+    fn rotate(&mut self) -> bool {
+        self.file = None;
+        if let Ok(meta) = std::fs::symlink_metadata(&self.backup)
+            && (meta.file_type().is_symlink() || !meta.is_file())
+        {
+            return false;
+        }
+        #[cfg(not(unix))]
+        {
+            if self.backup.exists() && std::fs::remove_file(&self.backup).is_err() {
+                return false;
+            }
+        }
+        if std::fs::rename(&self.path, &self.backup).is_err() {
+            return false;
+        }
+        self.len = 0;
+        self.open_append().is_some()
+    }
+
+    fn write_bytes(&mut self, buf: &[u8]) {
+        if buf.is_empty() {
+            return;
+        }
+        if self.file.is_none() && self.open_append().is_none() {
+            return;
+        }
+        if self.len >= self.max_bytes && !self.rotate() {
+            return;
+        }
+        if let Some(file) = self.file.as_mut()
+            && file.write_all(buf).is_ok()
+        {
+            self.len = self.len.saturating_add(buf.len() as u64);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RotatingLogMakeWriter {
+    state: std::sync::Arc<std::sync::Mutex<RotatingFileState>>,
+}
+
+impl RotatingLogMakeWriter {
+    fn new(path: PathBuf, max_bytes: u64) -> Self {
+        Self {
+            state: std::sync::Arc::new(std::sync::Mutex::new(RotatingFileState::new(
+                path, max_bytes,
+            ))),
+        }
+    }
+}
+
+struct RotatingLogGuard {
+    state: std::sync::Arc<std::sync::Mutex<RotatingFileState>>,
+}
+
+impl Write for RotatingLogGuard {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.write_bytes(buf);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Ok(mut guard) = self.state.lock()
+            && let Some(file) = guard.file.as_mut()
+        {
+            let _ = file.flush();
+        }
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for RotatingLogMakeWriter {
+    type Writer = RotatingLogGuard;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        RotatingLogGuard {
+            state: self.state.clone(),
+        }
+    }
+}
+
+/// Initializes the global `tracing` subscriber to write rotating logs to `<data>/server.log`.
+pub fn init_server_logging(dir: &Path) {
+    let filter = tracing_subscriber::EnvFilter::try_from_env("OAH_LOG")
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let writer = RotatingLogMakeWriter::new(dir.join("server.log"), LOG_MAX_BYTES);
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(false)
+        .with_writer(writer)
+        .try_init();
+}
 
 /// Holds an exclusive lock on `<data>/.instance.lock` for the life of the process, or `None`
 /// when another copy of the app already holds it.
@@ -427,5 +626,100 @@ mod tests {
         std::fs::create_dir_all(dir.join("storage")).unwrap();
         assert!(Secrets::load_or_create(&dir).is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn server_log_rotates_at_size_cap_with_private_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("server.log");
+        let backup_path = dir.path().join("server.log.1");
+        let make = RotatingLogMakeWriter::new(log_path.clone(), 64);
+
+        {
+            let mut w = tracing_subscriber::fmt::MakeWriter::make_writer(&make);
+            w.write_all(&[b'a'; 70]).unwrap();
+            w.flush().unwrap();
+        }
+        assert!(log_path.exists());
+        assert!(!backup_path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&log_path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        {
+            let mut w = tracing_subscriber::fmt::MakeWriter::make_writer(&make);
+            w.write_all(b"after-rotation\n").unwrap();
+            w.flush().unwrap();
+        }
+        assert!(backup_path.exists());
+        assert_eq!(std::fs::read(&backup_path).unwrap().len(), 70);
+        assert_eq!(std::fs::read(&log_path).unwrap(), b"after-rotation\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn server_log_tightens_existing_0644_and_refuses_symlinks_hardlinks_and_bad_backup() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("server.log");
+        std::fs::write(&log_path, b"old-line\n").unwrap();
+        std::fs::set_permissions(&log_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let make = RotatingLogMakeWriter::new(log_path.clone(), 1024);
+        {
+            let mut w = tracing_subscriber::fmt::MakeWriter::make_writer(&make);
+            w.write_all(b"new-line\n").unwrap();
+        }
+        let mode = std::fs::metadata(&log_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "existing 0644 log file must be tightened to 0600"
+        );
+        assert_eq!(std::fs::read(&log_path).unwrap(), b"old-line\nnew-line\n");
+
+        // Symlink target is refused without touching the pointed-to file.
+        let sym_dir = tempfile::tempdir().unwrap();
+        let victim = sym_dir.path().join("victim.txt");
+        std::fs::write(&victim, b"untouched").unwrap();
+        let sym_log = sym_dir.path().join("server.log");
+        symlink(&victim, &sym_log).unwrap();
+        let sym_make = RotatingLogMakeWriter::new(sym_log.clone(), 1024);
+        {
+            let mut w = tracing_subscriber::fmt::MakeWriter::make_writer(&sym_make);
+            w.write_all(b"should-not-write\n").unwrap();
+        }
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+
+        // Hardlink target (st_nlink > 1) is refused.
+        let hl_dir = tempfile::tempdir().unwrap();
+        let original = hl_dir.path().join("original.txt");
+        let hardlink_log = hl_dir.path().join("server.log");
+        std::fs::write(&original, b"keep").unwrap();
+        std::fs::hard_link(&original, &hardlink_log).unwrap();
+        let hl_make = RotatingLogMakeWriter::new(hardlink_log.clone(), 1024);
+        {
+            let mut w = tracing_subscriber::fmt::MakeWriter::make_writer(&hl_make);
+            w.write_all(b"blocked\n").unwrap();
+        }
+        assert_eq!(std::fs::read(&original).unwrap(), b"keep");
+
+        // When backup cannot be replaced (e.g. a directory sits at server.log.1), rotation fails
+        // closed instead of destroying the backup or appending past the cap unboundedly.
+        let rot_dir = tempfile::tempdir().unwrap();
+        let rot_log = rot_dir.path().join("server.log");
+        let bad_backup = rot_dir.path().join("server.log.1");
+        std::fs::create_dir(&bad_backup).unwrap();
+        let rot_make = RotatingLogMakeWriter::new(rot_log.clone(), 16);
+        {
+            let mut w = tracing_subscriber::fmt::MakeWriter::make_writer(&rot_make);
+            w.write_all(&[b'x'; 20]).unwrap();
+            w.write_all(b"must-not-append").unwrap();
+        }
+        assert!(bad_backup.is_dir());
+        assert_eq!(std::fs::read(&rot_log).unwrap().len(), 20);
     }
 }

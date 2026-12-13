@@ -1,7 +1,7 @@
 //! Manual sync, the sync run (listing, dedupe, tombstones, devices), and the auto sync worker (spec/plaud.md).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
@@ -172,7 +172,25 @@ struct SyncBody {
 type SharedRun = Shared<BoxFuture<'static, Report>>;
 
 /// Runs in progress, by user. A second request for the same user joins the first run.
-static RUNS: LazyLock<Mutex<HashMap<String, SharedRun>>> = LazyLock::new(Default::default);
+static RUNS: LazyLock<Mutex<HashMap<String, (u64, SharedRun)>>> = LazyLock::new(Default::default);
+static NEXT_RUN_ID: AtomicU64 = AtomicU64::new(1);
+
+struct RunGuard {
+    user_id: String,
+    run_id: u64,
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        let mut runs = RUNS.lock().unwrap_or_else(|e| e.into_inner());
+        if runs
+            .get(&self.user_id)
+            .is_some_and(|(id, _)| *id == self.run_id)
+        {
+            runs.remove(&self.user_id);
+        }
+    }
+}
 
 pub async fn manual(
     State(state): State<AppState>,
@@ -235,17 +253,41 @@ async fn run_shared_once(state: &AppState, user_id: &str, allow_settle: bool) ->
     let (fut, joined) = {
         let mut runs = RUNS.lock().unwrap_or_else(|e| e.into_inner());
         match runs.get(user_id) {
-            Some(f) => (f.clone(), true),
+            Some((_, f)) => (f.clone(), true),
             None => {
+                let run_id = NEXT_RUN_ID.fetch_add(1, Ordering::Relaxed);
                 let (s, uid) = (state.clone(), user_id.to_owned());
+                let handle = tokio::spawn(async move {
+                    let _guard = RunGuard {
+                        user_id: uid.clone(),
+                        run_id,
+                    };
+                    match tokio::time::timeout(RUN_TIMEOUT, run(&s, &uid, allow_settle)).await {
+                        Ok(report) => report,
+                        Err(_) => {
+                            tracing::warn!(user = %uid, "plaud sync timed out");
+                            Report {
+                                errors: vec!["Sync timed out".into()],
+                                ..Report::default()
+                            }
+                        }
+                    }
+                });
                 let f = async move {
-                    let report = run(&s, &uid, allow_settle).await;
-                    RUNS.lock().unwrap_or_else(|e| e.into_inner()).remove(&uid);
-                    report
+                    match handle.await {
+                        Ok(report) => report,
+                        Err(e) => {
+                            tracing::error!(error = %e, "plaud sync task aborted");
+                            Report {
+                                errors: vec!["Sync failed unexpectedly".into()],
+                                ..Report::default()
+                            }
+                        }
+                    }
                 }
                 .boxed()
                 .shared();
-                runs.insert(user_id.to_owned(), f.clone());
+                runs.insert(user_id.to_owned(), (run_id, f.clone()));
                 (f, false)
             }
         }
@@ -915,8 +957,19 @@ async fn process(state: &AppState, ctx: &Ctx, r: &Recording) -> Result<Outcome, 
                     Err(e) => return Err(e),
                 }
             } else {
+                let pref = if ctx.merge_splits || ctx.merge_by_day {
+                    split::choose_audio_preference(
+                        &ctx.client,
+                        std::slice::from_ref(&hydrated),
+                        false,
+                    )
+                    .await?
+                } else {
+                    super::v4::AudioPreference::Default
+                };
                 let storage =
-                    import::store_audio(state, &ctx.user_id, &ctx.client, &hydrated.id).await?;
+                    import::store_audio_with(state, &ctx.user_id, &ctx.client, &hydrated.id, pref)
+                        .await?;
                 match update_row_with_audio(state, &hydrated, &id, Some(&storage), true, false)
                     .await
                 {
@@ -936,8 +989,15 @@ async fn process(state: &AppState, ctx: &Ctx, r: &Recording) -> Result<Outcome, 
         }
         ExistingKind::New => {
             let hydrated = ctx.client.hydrate_recording(r).await?;
+            let pref = if ctx.merge_splits || ctx.merge_by_day {
+                split::choose_audio_preference(&ctx.client, std::slice::from_ref(&hydrated), false)
+                    .await?
+            } else {
+                super::v4::AudioPreference::Default
+            };
             let storage =
-                import::store_audio(state, &ctx.user_id, &ctx.client, &hydrated.id).await?;
+                import::store_audio_with(state, &ctx.user_id, &ctx.client, &hydrated.id, pref)
+                    .await?;
             let (id, title) = match insert_row(state, ctx, &hydrated, &storage).await {
                 Ok(pair) => pair,
                 Err(e) => {
@@ -2368,5 +2428,45 @@ mod title_tests {
             text,
             "Speaker 1: Text f_m0\n\nSpeaker 1: Text f_m1\n\nSpeaker 1: Text f_m2"
         );
+    }
+
+    #[test]
+    fn run_guard_clears_active_entry_on_drop_and_ignores_newer_runs() {
+        let uid = format!("guard-test-{}", ids::new_id());
+        let dummy = async { Report::default() }.boxed().shared();
+        {
+            let mut runs = RUNS.lock().unwrap_or_else(|e| e.into_inner());
+            runs.insert(uid.clone(), (100, dummy.clone()));
+        }
+        {
+            let _guard = RunGuard {
+                user_id: uid.clone(),
+                run_id: 100,
+            };
+        }
+        assert!(
+            !RUNS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&uid),
+            "RunGuard drop must remove matching entry"
+        );
+
+        {
+            let mut runs = RUNS.lock().unwrap_or_else(|e| e.into_inner());
+            runs.insert(uid.clone(), (200, dummy));
+        }
+        {
+            let _stale_guard = RunGuard {
+                user_id: uid.clone(),
+                run_id: 100,
+            };
+        }
+        let mut runs = RUNS.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            runs.get(&uid).is_some_and(|(id, _)| *id == 200),
+            "stale RunGuard must not remove a newer run"
+        );
+        runs.remove(&uid);
     }
 }

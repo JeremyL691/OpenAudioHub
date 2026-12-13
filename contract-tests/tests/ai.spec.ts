@@ -190,7 +190,7 @@ test.describe("provider settings", () => {
 
     test("update replaces fields and keeps the stored key when none is sent", async () => {
         const api = await user("ai-update");
-        const p = await addProvider(api, { baseUrl: fakeAiBaseUrl });
+        const p = await addProvider(api, { provider: "OpenAI", baseUrl: fakeAiBaseUrl });
         const res = await api.put(`/api/settings/ai/providers/${p.id}`, {
             data: {
                 defaultModel: "fake-chat-1",
@@ -207,7 +207,23 @@ test.describe("provider settings", () => {
         expect(row?.defaultModel).toBe("fake-chat-1");
         expect(row?.isDefaultTranscription).toBe(true);
 
-        // The stored key still works: the test endpoint uses it when no key is sent.
+        // Testing a different origin with a stored id without sending apiKey is refused.
+        const crossOriginTest = await api.post("/api/settings/ai/providers/test", {
+            data: { id: p.id, baseUrl: fakeAiBaseUrl },
+        });
+        expect(crossOriginTest.status()).toBe(400);
+        expect((await crossOriginTest.json()).code).toBe("MISSING_REQUIRED_FIELD");
+
+        // Updating back to the fake AI origin keeps the stored key usable for same-origin tests.
+        const restore = await api.put(`/api/settings/ai/providers/${p.id}`, {
+            data: {
+                baseUrl: fakeAiBaseUrl,
+                defaultModel: "fake-chat-1",
+                isDefaultTranscription: true,
+                isDefaultEnhancement: true,
+            },
+        });
+        expect(restore.status()).toBe(200);
         const test = await api.post("/api/settings/ai/providers/test", {
             data: { id: p.id, baseUrl: fakeAiBaseUrl },
         });
@@ -301,12 +317,26 @@ test.describe("provider settings", () => {
                 data: {
                     provider: name,
                     apiKey: KEY,
+                    baseUrl: name === "Custom" ? fakeAiBaseUrl : undefined,
                     isDefaultTranscription: true,
                     isDefaultEnhancement: true,
                 },
             });
             expect(res.status(), name).toBe(200);
         }
+
+        // Custom requires an explicit http(s) base URL and never falls back to OpenAI.
+        const missingBase = await api.post("/api/settings/ai/providers", {
+            data: { provider: "Custom", apiKey: KEY },
+        });
+        expect(missingBase.status()).toBe(400);
+        expect((await missingBase.json()).code).toBe("INVALID_INPUT");
+
+        const modelsMissingBase = await api.post("/api/settings/ai/providers/models", {
+            data: { provider: "Custom", apiKey: KEY, kind: "chat" },
+        });
+        expect(modelsMissingBase.status()).toBe(400);
+        expect((await modelsMissingBase.json()).code).toBe("INVALID_INPUT");
     });
 
     test("provider routes need a session", async () => {
@@ -442,7 +472,7 @@ test.describe("provider model list", () => {
         const { models } = (await res.json()) as {
             models: { id: string; name: string }[];
         };
-        expect(models.map((m) => m.id)).toEqual(["fake-chat-1", "fake-whisper-1"]);
+        expect(models.map((m) => m.id)).toEqual(["fake-chat-1", "fake-chat-2"]);
         for (const m of models) expect(m.name).toBe(m.id);
     });
 
@@ -461,7 +491,7 @@ test.describe("provider model list", () => {
         const api = await user("ai-models-none");
         const res = await api.post("/api/settings/ai/providers/models", {
             data: {
-                provider: "Custom",
+                provider: "ElevenLabs",
                 apiKey: KEY,
                 baseUrl: fakeAiBaseUrl,
                 kind: "chat",
@@ -469,6 +499,18 @@ test.describe("provider model list", () => {
         });
         expect(res.status()).toBe(200);
         expect(await res.json()).toEqual({ models: [] });
+
+        const custom = await api.post("/api/settings/ai/providers/models", {
+            data: {
+                provider: "Custom",
+                apiKey: KEY,
+                baseUrl: fakeAiBaseUrl,
+                kind: "chat",
+            },
+        });
+        expect(custom.status()).toBe(200);
+        const customBody = (await custom.json()) as { models: { id: string }[] };
+        expect(customBody.models.map((m) => m.id)).toEqual(["fake-chat-1", "fake-chat-2"]);
     });
 
     test("model list needs a provider and a key", async () => {
@@ -782,5 +824,118 @@ test.describe("summaries", () => {
         expect((await jobs.json()).status).toBe("completed");
         const after = await seq();
         expect(after).toBeGreaterThan(before);
+    });
+
+    test("o3 and gpt-5 models omit temperature and send max_completion_tokens on probe and summary", async () => {
+        const api = await user("ai-reasoning-contract");
+        for (const model of ["o3", "openai/gpt-5-mini"]) {
+            const probe = await api.post("/api/settings/ai/providers/test", {
+                data: {
+                    provider: "OpenRouter",
+                    apiKey: KEY,
+                    baseUrl: fakeAiBaseUrl,
+                    model,
+                    kind: "chat",
+                },
+            });
+            expect(probe.status()).toBe(200);
+            expect((await probe.json()).ok, model).toBe(true);
+        }
+
+        const id = await uploadRecording(api);
+        await addProvider(api, {
+            provider: "Custom",
+            baseUrl: fakeAiBaseUrl,
+            transcriptionModel: "fake-whisper-1",
+            enhancementModel: "openai/gpt-5-mini",
+            isDefaultTranscription: true,
+            isDefaultEnhancement: true,
+        });
+        expect((await api.post(`/api/recordings/${id}/transcribe`)).status()).toBe(200);
+        const sum = await api.post(`/api/recordings/${id}/summary`, { data: {} });
+        expect(sum.status()).toBe(200);
+        const sent = (await fakeAiRequests("/chat/completions")).filter(
+            (r) => (r.json as { model?: string } | null)?.model === "openai/gpt-5-mini",
+        );
+        expect(sent.length).toBeGreaterThan(0);
+        const latest = sent.at(-1)?.json as Record<string, unknown>;
+        expect(latest.temperature).toBeUndefined();
+        expect(latest.max_tokens).toBeUndefined();
+        expect(typeof latest.max_completion_tokens).toBe("number");
+    });
+
+    test("Together AI bare-array /models parses and filters non-chat models", async () => {
+        const api = await user("ai-together-bare");
+        const togetherBase = `${fakeAiBaseUrl.replace(/\/v1$/, "")}/together/v1`;
+        const res = await api.post("/api/settings/ai/providers/models", {
+            data: {
+                provider: "Together AI",
+                apiKey: KEY,
+                baseUrl: togetherBase,
+                kind: "chat",
+            },
+        });
+        expect(res.status()).toBe(200);
+        const body = (await res.json()) as { models: { id: string }[] };
+        expect(body.models.map((m) => m.id)).toEqual(["meta-llama/Llama-3.3-70B-Instruct-Turbo"]);
+    });
+
+    test("OpenRouter audio probe uses /chat/completions with input_audio", async () => {
+        const api = await user("ai-openrouter-audio-probe");
+        const before = (await fakeAiRequests("/chat/completions")).reduce((m, r) => Math.max(m, r.seq), 0);
+        const res = await api.post("/api/settings/ai/providers/test", {
+            data: {
+                provider: "OpenRouter",
+                apiKey: KEY,
+                baseUrl: fakeAiBaseUrl,
+                model: "google/gemini-2.5-flash",
+                kind: "transcription",
+            },
+        });
+        expect(res.status()).toBe(200);
+        const body = (await res.json()) as { ok: boolean; kind: string };
+        expect(body.ok).toBe(true);
+        expect(body.kind).toBe("transcription");
+        const hits = (await fakeAiRequests("/chat/completions")).filter(
+            (r) => r.seq > before && (r.json as { hasInputAudio?: boolean } | null)?.hasInputAudio === true,
+        );
+        expect(hits.length).toBeGreaterThan(0);
+        expect((hits.at(-1)?.json as { model?: string } | null)?.model).toBe("google/gemini-2.5-flash");
+    });
+
+    test("LM Studio is refused as transcription default and multi-user requires API keys for localhost providers", async () => {
+        const api = await user("ai-local-keyless");
+        const badLm = await api.post("/api/settings/ai/providers", {
+            data: {
+                provider: "LM Studio",
+                apiKey: KEY,
+                baseUrl: fakeAiBaseUrl,
+                isDefaultTranscription: true,
+            },
+        });
+        expect(badLm.status()).toBe(400);
+
+        // Multi-user server deployments do not expose server localhost without an API key.
+        const keylessOllama = await api.post("/api/settings/ai/providers", {
+            data: {
+                provider: "Ollama",
+                baseUrl: fakeAiBaseUrl,
+                defaultModel: "fake-chat-1",
+                isDefaultEnhancement: true,
+            },
+        });
+        expect(keylessOllama.status()).toBe(400);
+        expect((await keylessOllama.json()).code).toBe("MISSING_REQUIRED_FIELD");
+
+        const ollamaWithKey = await api.post("/api/settings/ai/providers", {
+            data: {
+                provider: "Ollama",
+                apiKey: KEY,
+                baseUrl: fakeAiBaseUrl,
+                defaultModel: "fake-chat-1",
+                isDefaultEnhancement: true,
+            },
+        });
+        expect(ollamaWithKey.status()).toBe(200);
     });
 });

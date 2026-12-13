@@ -323,11 +323,12 @@ async fn transcribe(
                 )),
                 Err(RunError::Api(e)) => Err(e),
                 Err(RunError::Provider(e)) => {
-                    let mut err = AppError::new(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "TRANSCRIPTION_FAILED",
-                        e.message.clone(),
-                    );
+                    let (status, code) = if e.code == "FILE_TOO_LARGE" {
+                        (StatusCode::PAYLOAD_TOO_LARGE, "FILE_TOO_LARGE")
+                    } else {
+                        (StatusCode::INTERNAL_SERVER_ERROR, "TRANSCRIPTION_FAILED")
+                    };
+                    let mut err = AppError::new(status, code, e.message.clone());
                     err.source = Some(format!("{}: {}", e.code, e.message));
                     Err(err)
                 }

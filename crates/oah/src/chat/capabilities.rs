@@ -169,9 +169,7 @@ impl Entry {
 /// interface says the support is unknown rather than unsupported, and the conservative local
 /// context budget is used.
 const CATALOG: &[Entry] = &[
-    // Checked against OpenRouter on 2026-10-21: the model answers a streamed request with all six
-    // levels below and reports a 1,000,000-token context window. It is a free model, so capacity
-    // comes from the provider's shared pool and a request may still be rate-limited upstream.
+    // OpenRouter verified models.
     Entry {
         provider: "OpenRouter",
         model: "minimax/minimax-m3.1-flash:free",
@@ -185,18 +183,252 @@ const CATALOG: &[Entry] = &[
         ],
         context: Some(1_000_000),
     },
-    // OpenCode Go default chat model: deepseek-v4.1-flash with 128,000 context length.
+    Entry {
+        provider: "OpenRouter",
+        model: "openai/gpt-5*",
+        levels: &[Effort::Minimal, Effort::Low, Effort::Medium, Effort::High],
+        context: Some(400_000),
+    },
+    Entry {
+        provider: "OpenRouter",
+        model: "openai/o3*",
+        levels: &[Effort::Low, Effort::Medium, Effort::High],
+        context: Some(200_000),
+    },
+    Entry {
+        provider: "OpenRouter",
+        model: "openai/o4-mini*",
+        levels: &[Effort::Low, Effort::Medium, Effort::High],
+        context: Some(200_000),
+    },
+    Entry {
+        provider: "OpenRouter",
+        model: "openai/gpt-4.1*",
+        levels: &[],
+        context: Some(1_047_576),
+    },
+    Entry {
+        provider: "OpenRouter",
+        model: "openai/gpt-4o*",
+        levels: &[],
+        context: Some(128_000),
+    },
+    Entry {
+        provider: "OpenRouter",
+        model: "google/gemini-2.5*",
+        levels: &[Effort::Minimal, Effort::Low, Effort::Medium, Effort::High],
+        context: Some(1_048_576),
+    },
+    Entry {
+        provider: "OpenRouter",
+        model: "google/gemini-3*",
+        levels: &[Effort::Minimal, Effort::Low, Effort::Medium, Effort::High],
+        context: Some(1_048_576),
+    },
+    Entry {
+        provider: "OpenRouter",
+        model: "anthropic/claude-sonnet-4*",
+        levels: &[Effort::Low, Effort::Medium, Effort::High],
+        context: Some(200_000),
+    },
+    Entry {
+        provider: "OpenRouter",
+        model: "anthropic/claude-opus-4*",
+        levels: &[Effort::Low, Effort::Medium, Effort::High],
+        context: Some(200_000),
+    },
+    Entry {
+        provider: "OpenRouter",
+        model: "anthropic/claude-3.7*",
+        levels: &[Effort::Low, Effort::Medium, Effort::High],
+        context: Some(200_000),
+    },
+    Entry {
+        provider: "OpenRouter",
+        model: "anthropic/claude-3.5*",
+        levels: &[],
+        context: Some(200_000),
+    },
+    Entry {
+        provider: "OpenRouter",
+        model: "deepseek/deepseek-r1*",
+        levels: &[Effort::Low, Effort::Medium, Effort::High],
+        context: Some(64_000),
+    },
+    Entry {
+        provider: "OpenRouter",
+        model: "deepseek/deepseek-chat*",
+        levels: &[],
+        context: Some(64_000),
+    },
+    // OpenAI direct models.
+    Entry {
+        provider: "OpenAI",
+        model: "gpt-5*",
+        levels: &[Effort::Minimal, Effort::Low, Effort::Medium, Effort::High],
+        context: Some(400_000),
+    },
+    Entry {
+        provider: "OpenAI",
+        model: "o3*",
+        levels: &[Effort::Low, Effort::Medium, Effort::High],
+        context: Some(200_000),
+    },
+    Entry {
+        provider: "OpenAI",
+        model: "o4-mini*",
+        levels: &[Effort::Low, Effort::Medium, Effort::High],
+        context: Some(200_000),
+    },
+    Entry {
+        provider: "OpenAI",
+        model: "o1*",
+        levels: &[Effort::Low, Effort::Medium, Effort::High],
+        context: Some(200_000),
+    },
+    Entry {
+        provider: "OpenAI",
+        model: "gpt-4.1*",
+        levels: &[],
+        context: Some(1_047_576),
+    },
+    Entry {
+        provider: "OpenAI",
+        model: "gpt-4o*",
+        levels: &[],
+        context: Some(128_000),
+    },
+    // Google Gemini direct models.
+    Entry {
+        provider: "Google Gemini",
+        model: "gemini-4*",
+        levels: &[Effort::Minimal, Effort::Low, Effort::Medium, Effort::High],
+        context: Some(1_048_576),
+    },
+    Entry {
+        provider: "Google Gemini",
+        model: "gemini-3*",
+        levels: &[Effort::Minimal, Effort::Low, Effort::Medium, Effort::High],
+        context: Some(1_048_576),
+    },
+    Entry {
+        provider: "Google Gemini",
+        model: "gemini-2.5*",
+        levels: &[Effort::Minimal, Effort::Low, Effort::Medium, Effort::High],
+        context: Some(1_048_576),
+    },
+    // Groq active models.
+    Entry {
+        provider: "Groq",
+        model: "llama-3.3-70b-versatile",
+        levels: &[],
+        context: Some(128_000),
+    },
+    Entry {
+        provider: "Groq",
+        model: "llama-3.1-8b-instant",
+        levels: &[],
+        context: Some(128_000),
+    },
+    // Together AI models.
+    Entry {
+        provider: "Together AI",
+        model: "meta-llama/llama-3.3-70b-instruct-turbo",
+        levels: &[],
+        context: Some(128_000),
+    },
+    Entry {
+        provider: "Together AI",
+        model: "meta-llama/meta-llama-3.1-8b-instruct-turbo",
+        levels: &[],
+        context: Some(128_000),
+    },
+    Entry {
+        provider: "Together AI",
+        model: "deepseek-ai/deepseek-v3*",
+        levels: &[],
+        context: Some(64_000),
+    },
+    Entry {
+        provider: "Together AI",
+        model: "deepseek-ai/deepseek-r1*",
+        levels: &[],
+        context: Some(64_000),
+    },
+    Entry {
+        provider: "Together AI",
+        model: "qwen/qwen2.5-72b-instruct-turbo",
+        levels: &[],
+        context: Some(32_768),
+    },
+    // SiliconFlow (China) models.
+    Entry {
+        provider: "SiliconFlow (China)",
+        model: "deepseek-ai/deepseek-v3*",
+        levels: &[],
+        context: Some(64_000),
+    },
+    Entry {
+        provider: "SiliconFlow (China)",
+        model: "pro/deepseek-ai/deepseek-v3*",
+        levels: &[],
+        context: Some(64_000),
+    },
+    Entry {
+        provider: "SiliconFlow (China)",
+        model: "deepseek-ai/deepseek-r1*",
+        levels: &[],
+        context: Some(64_000),
+    },
+    Entry {
+        provider: "SiliconFlow (China)",
+        model: "qwen/qwen3-32b",
+        levels: &[],
+        context: Some(32_768),
+    },
+    Entry {
+        provider: "SiliconFlow (China)",
+        model: "qwen/qwen2.5-72b-instruct",
+        levels: &[],
+        context: Some(32_768),
+    },
+    Entry {
+        provider: "SiliconFlow (China)",
+        model: "qwen/qwen2.5-7b-instruct",
+        levels: &[],
+        context: Some(32_768),
+    },
+    // OpenCode Go default chat model.
     Entry {
         provider: "OpenCode Go",
         model: "deepseek-v4.1-flash",
         levels: &[Effort::Minimal, Effort::Low, Effort::Medium, Effort::High],
         context: Some(128_000),
     },
-    // DeepSeek models have at least 64,000 context window across providers.
+    // Generic DeepSeek models on direct or custom OpenAI-compatible endpoints do not accept
+    // `reasoning_effort` on `deepseek-chat`.
     Entry {
         provider: "",
-        model: "deepseek*",
-        levels: &[Effort::Minimal, Effort::Low, Effort::Medium, Effort::High],
+        model: "deepseek-chat*",
+        levels: &[],
+        context: Some(64_000),
+    },
+    Entry {
+        provider: "",
+        model: "deepseek-reasoner*",
+        levels: &[],
+        context: Some(64_000),
+    },
+    Entry {
+        provider: "",
+        model: "deepseek-v3*",
+        levels: &[],
+        context: Some(64_000),
+    },
+    Entry {
+        provider: "",
+        model: "deepseek-r1*",
+        levels: &[],
         context: Some(64_000),
     },
 ];
@@ -221,8 +453,7 @@ mod catalog_tests {
         for (provider, model) in [
             ("Custom", "my-chat-model"),
             ("Ollama", "llama3"),
-            ("OpenAI", "gpt-4o-mini"),
-            ("Google Gemini", "gemini-2.5-flash"),
+            ("OpenAI", "unverified-future-model"),
             // The same id on another provider is another service, so it stays unknown.
             ("Custom", "minimax/minimax-m3.1-flash:free"),
         ] {
@@ -232,7 +463,63 @@ mod catalog_tests {
                 "{provider}/{model}"
             );
         }
-        assert_eq!(context_window("OpenAI", "gpt-4o-mini"), None);
+        assert_eq!(context_window("Custom", "my-chat-model"), None);
+    }
+
+    #[test]
+    fn verified_catalog_models_report_real_windows_and_effort_support() {
+        assert_eq!(
+            support_for("Custom", "deepseek-chat"),
+            EffortSupport::Levels(BTreeSet::new())
+        );
+        assert_eq!(
+            resolve(
+                EffortChoice::Level(Effort::High),
+                &support_for("Custom", "deepseek-chat")
+            ),
+            EffortDecision::NotSupported
+        );
+        assert_eq!(context_window("Custom", "deepseek-chat"), Some(64_000));
+
+        assert_eq!(context_window("OpenAI", "gpt-4o-mini"), Some(128_000));
+        assert_eq!(
+            support_for("OpenAI", "gpt-4o-mini"),
+            EffortSupport::Levels(BTreeSet::new())
+        );
+        assert_eq!(context_window("OpenAI", "gpt-4.1"), Some(1_047_576));
+        assert_eq!(context_window("OpenAI", "o3"), Some(200_000));
+        assert_eq!(context_window("OpenAI", "gpt-5-mini"), Some(400_000));
+        assert_eq!(
+            resolve(
+                EffortChoice::Level(Effort::Medium),
+                &support_for("OpenAI", "o3")
+            ),
+            EffortDecision::Send(Effort::Medium)
+        );
+        assert_eq!(
+            context_window("Google Gemini", "gemini-2.5-flash"),
+            Some(1_048_576)
+        );
+        assert_eq!(
+            context_window("Google Gemini", "gemini-3.8-flash"),
+            Some(1_048_576)
+        );
+        assert_eq!(
+            context_window("Groq", "llama-3.3-70b-versatile"),
+            Some(128_000)
+        );
+        assert_eq!(
+            context_window("Together AI", "meta-llama/Llama-3.3-70B-Instruct-Turbo"),
+            Some(128_000)
+        );
+        assert_eq!(
+            context_window("SiliconFlow (China)", "deepseek-ai/DeepSeek-V3"),
+            Some(64_000)
+        );
+        assert_eq!(
+            context_window("OpenRouter", "anthropic/claude-sonnet-4"),
+            Some(200_000)
+        );
     }
 
     #[test]

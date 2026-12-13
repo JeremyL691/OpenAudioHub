@@ -518,28 +518,23 @@ pub(crate) async fn store_in_local_folder(
         .strip_suffix(&format!(".{ext}"))
         .or_else(|| stem.strip_suffix(&format!(".{}", ext.to_ascii_uppercase())))
         .unwrap_or(&stem);
-    let mut n = 1usize;
-    let dest = loop {
-        let name = if n == 1 {
-            format!("{stem}.{ext}")
-        } else {
-            format!("{stem} ({n}).{ext}")
-        };
-        let candidate = folder.join(name);
-        if !tokio::fs::try_exists(&candidate).await.unwrap_or(false) {
-            break candidate;
-        }
-        n += 1;
-    };
     let tmp = folder.join(format!(".local-{}.partial", ids::new_id()));
     if let Err(e) = tokio::fs::copy(staged, &tmp).await {
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(AppError::internal(e));
     }
-    if let Err(e) = tokio::fs::rename(&tmp, &dest).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(AppError::internal(e));
-    }
+    let reserved = std::collections::HashSet::new();
+    let dest = match crate::export::auto::publish_unique_no_overwrite(
+        &tmp, folder, stem, ext, None, &reserved,
+    )
+    .await
+    {
+        Ok(dest) => dest,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(AppError::internal(e));
+        }
+    };
     let _ = tokio::fs::remove_file(staged).await;
     Ok(dest)
 }
@@ -1706,11 +1701,29 @@ async fn merge(
         None
     };
     let eligible = crate::export::auto::auto_export_eligible(&state, &user.id).await;
+    let auto_export_dir = settings
+        .get("autoExportFolder")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let auto_export_format = settings
+        .get("autoExportFormat")
+        .and_then(Value::as_str)
+        .unwrap_or("mp3");
     let mut _folder_guard = None;
-    let (storage_type, stored) = if let Some(folder) = local_folder {
+    let (storage_type, stored, eligible) = if let Some(folder) = local_folder {
         _folder_guard = Some(crate::local_folder::lock().await);
         let dest = store_in_local_folder(&folder, &name, "ogg", &temp).await?;
-        ("local_folder", dest.to_string_lossy().into_owned())
+        let already_in_export_dir = auto_export_dir
+            .as_deref()
+            .is_some_and(|export_dir| crate::local_folder::same_dir(&folder, export_dir))
+            && matches!(auto_export_format, "ogg" | "original");
+        (
+            "local_folder",
+            dest.to_string_lossy().into_owned(),
+            eligible && !already_in_export_dir,
+        )
     } else {
         let stored = format!("{}/merged-{id}.ogg", user.id);
         let storage_type = state.storage.active_type();
@@ -1718,7 +1731,7 @@ async fn merge(
             .storage
             .store_staged(&stored, &temp, Some("audio/ogg"))
             .await?;
-        (storage_type, stored)
+        (storage_type, stored, eligible)
     };
 
     let start = rows

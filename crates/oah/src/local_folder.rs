@@ -410,22 +410,37 @@ pub async fn sync_user(
     }
 
     let mut active_paths: HashSet<String> = HashSet::new();
-    for r in existing.iter().filter(|r| r.deleted_at.is_none()) {
-        insert_active_path(&mut active_paths, &r.storage_path);
-        if let Some(enc) = r.auto_export_path.as_deref()
-            && let Ok(dec) = state.config.field_key.decrypt(enc)
-        {
-            insert_active_path(&mut active_paths, &dec);
-        }
-        if let Some(enc) = r.auto_export_target.as_deref()
-            && let Ok(dec) = state.config.field_key.decrypt(enc)
-        {
-            insert_active_path(&mut active_paths, &dec);
-        }
-        if r.storage_type != "local_folder"
-            && let Some(exp) = zip_export_paths.get(&r.id)
-        {
-            insert_active_path(&mut active_paths, exp);
+    for r in &existing {
+        if r.deleted_at.is_none() {
+            insert_active_path(&mut active_paths, &r.storage_path);
+            if let Some(enc) = r.auto_export_path.as_deref()
+                && let Ok(dec) = state.config.field_key.decrypt(enc)
+            {
+                insert_active_path(&mut active_paths, &dec);
+            }
+            if let Some(enc) = r.auto_export_target.as_deref()
+                && let Ok(dec) = state.config.field_key.decrypt(enc)
+            {
+                insert_active_path(&mut active_paths, &dec);
+            }
+            if r.storage_type != "local_folder"
+                && let Some(exp) = zip_export_paths.get(&r.id)
+            {
+                insert_active_path(&mut active_paths, exp);
+            }
+        } else if r.storage_type != "local_folder" {
+            // Keep exported copies of deleted internal/Plaud recordings excluded so a shared
+            // localStorageFolder does not re-import them as zombie folder-* recordings.
+            if let Some(enc) = r.auto_export_path.as_deref()
+                && let Ok(dec) = state.config.field_key.decrypt(enc)
+            {
+                insert_active_path(&mut active_paths, &dec);
+            }
+            if let Some(enc) = r.auto_export_target.as_deref()
+                && let Ok(dec) = state.config.field_key.decrypt(enc)
+            {
+                insert_active_path(&mut active_paths, &dec);
+            }
         }
     }
 
@@ -631,6 +646,19 @@ pub async fn sync_user(
             let _ = state.storage.delete("local", &old_local_path).await;
             z.storage_type = "local_folder".to_owned();
             z.storage_path = candidate.file_path_str.clone();
+            continue;
+        }
+
+        // Skip files whose content matches an active internal/Plaud recording (e.g. a lossless
+        // auto-export written into a shared folder) so no duplicate folder-* row is created.
+        if !file_md5.is_empty()
+            && existing.iter().any(|r| {
+                r.deleted_at.is_none()
+                    && r.storage_type != "local_folder"
+                    && r.file_md5 == file_md5
+                    && r.filesize == candidate.filesize
+            })
+        {
             continue;
         }
 
@@ -1015,5 +1043,83 @@ mod tests {
                 .await
                 .unwrap();
         assert!(dup_deleted.is_some());
+    }
+
+    #[tokio::test]
+    async fn deleted_plaud_export_and_active_plaud_duplicate_are_not_reimported() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let config = crate::Config::for_tests(dir.path());
+        let state = AppState::new(config, crate::db::open_memory().await.unwrap());
+        sqlx::query(
+            "INSERT INTO users (id, email, created_at, updated_at) VALUES ('u', 'u@example.test', 0, 0)",
+        )
+        .execute(&state.db)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO user_settings (user_id, data, updated_at) VALUES ('u', ?, 0)")
+            .bind(
+                json!({
+                    "localStorageFolder": folder.path().to_string_lossy(),
+                    "recordingTitleMode": "original",
+                })
+                .to_string(),
+            )
+            .execute(&state.db)
+            .await
+            .unwrap();
+
+        let deleted_export = folder.path().join("2026-11-21.m4a");
+        make_tone(&state.config.ffmpeg, &deleted_export, 440).await;
+        let active_export = folder.path().join("2026-11-22.m4a");
+        make_tone(&state.config.ffmpeg, &active_export, 880).await;
+        let active_md5 = media::file_md5(&active_export).await.unwrap();
+        let active_size = std::fs::metadata(&active_export).unwrap().len() as i64;
+
+        let now = now_ms();
+        // Deleted Plaud recording whose exported file still sits in the shared folder.
+        sqlx::query(
+            "INSERT INTO recordings (id, user_id, device_sn, plaud_file_id, filename, duration, start_time, end_time, \
+             filesize, file_md5, storage_type, storage_path, auto_export_path, plaud_version, is_trash, deleted_at, created_at, updated_at, title_source) \
+             VALUES ('plaud-del', 'u', 'SN1', 'f_del', ?, 1000, 1000, 2000, 100, 'md5del', 'local', 'u/f_del.m4a', ?, '1', 0, ?, ?, ?, 'date')",
+        )
+        .bind(state.config.field_key.encrypt("2026-11-21"))
+        .bind(state.config.field_key.encrypt(&deleted_export.to_string_lossy()))
+        .bind(now)
+        .bind(now)
+        .bind(now)
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+        // Active Plaud recording with identical lossless content sitting in the shared folder without auto_export_path set yet.
+        sqlx::query(
+            "INSERT INTO recordings (id, user_id, device_sn, plaud_file_id, filename, duration, start_time, end_time, \
+             filesize, file_md5, storage_type, storage_path, plaud_version, is_trash, created_at, updated_at, title_source) \
+             VALUES ('plaud-live', 'u', 'SN1', 'f_live', ?, 1000, 2000, 3000, ?, ?, 'local', 'u/f_live.m4a', '1', 0, ?, ?, 'date')",
+        )
+        .bind(state.config.field_key.encrypt("2026-11-22"))
+        .bind(active_size)
+        .bind(&active_md5)
+        .bind(now)
+        .bind(now)
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+        let settings = effective(&state, "u").await.unwrap();
+        let report = sync_user(&state, "u", folder.path(), &settings, true)
+            .await
+            .unwrap();
+        assert_eq!(report.synced, 0);
+        assert_eq!(report.removed, 0);
+
+        let live_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM recordings WHERE user_id = 'u' AND deleted_at IS NULL",
+        )
+        .fetch_all(&state.db)
+        .await
+        .unwrap();
+        assert_eq!(live_ids, vec!["plaud-live"]);
     }
 }

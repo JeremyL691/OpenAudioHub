@@ -331,7 +331,7 @@ Errors:
 - `422` `INVALID_FILE_FORMAT`, message `"<title>" has no readable audio`: an input has no readable duration. Not covered by tests.
 - `422` `INVALID_INPUT`, message `Merged recording would be longer than 24 hours`. Not covered by tests.
 - `401` `AUTH_SESSION_MISSING`.
-Side effects: a new recording row and a new stored audio file. When `localStorageFolder` is configured in user settings, the merged audio is stored directly in that folder with `storage_type = "local_folder"`. Waveform peaks are computed during merge and stored directly in `waveformPeaks`. Automatic export picks the merged recording up on the desktop build (see [export.md](export.md)). The original recordings are not changed.
+Side effects: a new recording row and a new stored audio file. When `localStorageFolder` is configured in user settings, the merged audio is stored directly in that folder with `storage_type = "local_folder"`. Waveform peaks are computed during merge and stored directly in `waveformPeaks`. Automatic export picks the merged recording up on the desktop build (see [export.md](export.md)), except when `localStorageFolder` and `autoExportFolder` resolve to the same directory with a matching format (`ogg` or `original`), in which case the file written to `localStorageFolder` already satisfies auto-export without duplicating it. The original recordings are not changed.
 
 The option to delete the originals is not part of this route. A client that wants it calls DELETE for each original after the merge succeeds.
 
