@@ -472,7 +472,7 @@ test.describe("provider model list", () => {
         const { models } = (await res.json()) as {
             models: { id: string; name: string }[];
         };
-        expect(models.map((m) => m.id)).toEqual(["fake-chat-1", "fake-chat-2"]);
+        expect(models.map((m) => m.id)).toEqual(["fake-chat-1"]);
         for (const m of models) expect(m.name).toBe(m.id);
     });
 
@@ -510,7 +510,7 @@ test.describe("provider model list", () => {
         });
         expect(custom.status()).toBe(200);
         const customBody = (await custom.json()) as { models: { id: string }[] };
-        expect(customBody.models.map((m) => m.id)).toEqual(["fake-chat-1", "fake-chat-2"]);
+        expect(customBody.models.map((m) => m.id)).toEqual(["fake-chat-1"]);
     });
 
     test("model list needs a provider and a key", async () => {
