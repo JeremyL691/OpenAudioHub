@@ -99,7 +99,7 @@ fn spawn_delete(provider: Provider, name: String) {
 /// `provider.base_url`, failing if an explicit base URL is invalid or disallowed.
 #[cfg(test)]
 pub fn upload_url(base_url: &str) -> Result<String, AiError> {
-    upload_url_for(base_url, cfg!(test))
+    upload_url_for(base_url, false)
 }
 
 pub fn upload_url_for(base_url: &str, allow_local: bool) -> Result<String, AiError> {
@@ -117,7 +117,7 @@ pub fn upload_url_for(base_url: &str, allow_local: bool) -> Result<String, AiErr
 /// Validates a Gemini file resource name (`files/<id>`) and resolves its API URL.
 #[cfg(test)]
 pub fn file_resource_url(base_url: &str, name: &str) -> Result<Option<String>, AiError> {
-    file_resource_url_for(base_url, name, cfg!(test))
+    file_resource_url_for(base_url, name, false)
 }
 
 pub fn file_resource_url_for(

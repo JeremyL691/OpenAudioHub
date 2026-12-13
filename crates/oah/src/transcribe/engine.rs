@@ -2354,7 +2354,7 @@ mod tests {
                                 "text": "Transcribed via Files API",
                                 "annotations": [{
                                     "type": "word_info",
-                                    "text": "Transcribed",
+                                    "text": "Transcribed via Files API",
                                     "start_offset": "0.1s",
                                     "end_offset": "0.8s",
                                     "speaker": "1"
@@ -2417,7 +2417,7 @@ mod tests {
         let ok = transcribe_file(&state, &provider, &large_ogg, &options)
             .await
             .unwrap();
-        assert_eq!(ok.text, "Transcribed via Files API");
+        assert_eq!(ok.text, "Speaker 1: Transcribed via Files API");
         assert_eq!(*store_flag_seen.lock().unwrap(), Some(false));
         assert_eq!(
             uploaded_uri_seen.lock().unwrap().as_deref(),

@@ -30,6 +30,8 @@ pub enum Timing {
     Native,
     /// Some times were corrected to fit the audio.
     Normalized,
+    /// Only some chunks have timing; untimed rows still carry usable transcript text.
+    Partial,
     /// No timeline, an unreadable one, or one this server cannot map to the text.
     None,
 }
@@ -41,19 +43,21 @@ impl Timing {
         match timeline_source {
             Some("native") => Self::Native,
             Some("normalized") => Self::Normalized,
+            Some("partial") => Self::Partial,
             _ => Self::None,
         }
     }
 
     /// True when a citation may offer a time.
     pub fn has_time(self) -> bool {
-        matches!(self, Self::Native | Self::Normalized)
+        matches!(self, Self::Native | Self::Normalized | Self::Partial)
     }
 
     pub fn as_str(self) -> Option<&'static str> {
         match self {
             Self::Native => Some("native"),
             Self::Normalized => Some("normalized"),
+            Self::Partial => Some("partial"),
             Self::None => None,
         }
     }

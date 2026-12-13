@@ -102,13 +102,27 @@ pub fn units(text: &str, timeline: Option<&Value>, timing: Timing) -> Vec<Unit> 
     line_units(text)
 }
 
-/// Units from timeline rows. A row without text or without a time is skipped, and short rows of
-/// one speaker are joined so a citation is not a single word.
+/// Units from timeline rows. Marked gaps carry text without a seek position.
 fn segment_units(rows: &[Value], timing: Timing) -> Vec<Unit> {
     let approximate = matches!(timing, Timing::Normalized);
     let mut out: Vec<Unit> = Vec::new();
     for (index, row) in rows.iter().enumerate() {
         let text = row["text"].as_str().map(str::trim).unwrap_or_default();
+        if timing == Timing::Partial && row["timestamp_source"] == "missing" && !text.is_empty() {
+            out.push(Unit {
+                ordinal: out.len() as i64,
+                text: text.to_owned(),
+                speaker: None,
+                start_ms: None,
+                end_ms: None,
+                approximate: false,
+                place: Place::Segments {
+                    first: index,
+                    last: index,
+                },
+            });
+            continue;
+        }
         let (Some(start), Some(end)) = (row["start_ms"].as_i64(), row["end_ms"].as_i64()) else {
             continue;
         };
@@ -119,7 +133,15 @@ fn segment_units(rows: &[Value], timing: Timing) -> Vec<Unit> {
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+            .map(|speaker| {
+                if row["speaker_scope"] == "chunk"
+                    && let Some(chunk) = row["chunk_index"].as_u64()
+                {
+                    format!("{speaker} (chunk {})", chunk + 1)
+                } else {
+                    speaker.to_owned()
+                }
+            });
         if let Some(last) = out.last_mut()
             && let Place::Segments {
                 first,
@@ -127,6 +149,7 @@ fn segment_units(rows: &[Value], timing: Timing) -> Vec<Unit> {
             } = last.place
             && last_index + 1 == index
             && last.speaker == speaker
+            && last.start_ms.is_some()
             && last.text.chars().count() < MERGE_BELOW_CHARS
             && last.text.chars().count() + 1 + text.chars().count() <= MERGE_MAX_CHARS
             && end - last.start_ms.unwrap_or(start) <= MERGE_MAX_MS
@@ -142,7 +165,7 @@ fn segment_units(rows: &[Value], timing: Timing) -> Vec<Unit> {
             speaker,
             start_ms: Some(start),
             end_ms: Some(end.max(start)),
-            approximate,
+            approximate: approximate || row["timestamp_source"] == "normalized",
             place: Place::Segments {
                 first: index,
                 last: index,

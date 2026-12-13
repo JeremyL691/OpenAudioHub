@@ -942,11 +942,11 @@ pub fn merge(chunks: &[ChunkIn]) -> Merged {
     let language = resolve_language(chunks);
 
     let mut items: Vec<Item> = Vec::new();
-    let mut needs_alignment = false;
+    let mut untimed: Vec<usize> = Vec::new();
     let mut prev_chunk_end_sample: Option<u64> = None;
     let mut inline_chunks: HashSet<usize> = HashSet::new();
     let has_overlap_chunks = chunks.iter().any(|c| c.overlap_prefix_samples > 0);
-    for chunk in chunks {
+    for (pos, chunk) in chunks.iter().enumerate() {
         match chunk_items(chunk) {
             Some(mut found) => {
                 if chunk.overlap_prefix_samples > 0
@@ -967,11 +967,29 @@ pub fn merge(chunks: &[ChunkIn]) -> Merged {
                 }
                 items.append(&mut found);
             }
-            None => needs_alignment = true,
+            None => untimed.push(pos),
         }
         prev_chunk_end_sample = Some(chunk.end_sample);
     }
-    if needs_alignment {
+    let gaps: Vec<Value> = untimed
+        .iter()
+        .filter_map(|&pos| {
+            let chunk = &chunks[pos];
+            let piece = chunk.result.text.trim();
+            if piece.is_empty() {
+                return None;
+            }
+            Some(json!({
+                "start_ms": ms_round(chunk.start_sample as f64 / SAMPLE_RATE * 1000.0),
+                "end_ms": ms_round(chunk.end_sample as f64 / SAMPLE_RATE * 1000.0),
+                "text": piece,
+                "chunk_index": chunk.index,
+                "timestamp_source": "missing",
+            }))
+        })
+        .collect();
+    let needs_alignment = !untimed.is_empty();
+    if needs_alignment && items.is_empty() {
         return Merged {
             transcript: Transcript {
                 text,
@@ -985,34 +1003,39 @@ pub fn merge(chunks: &[ChunkIn]) -> Merged {
     }
     items.sort_by_key(|i| (i.start_ms, i.end_ms));
 
-    if !items.is_empty() && chunks.iter().any(|c| is_stamped_diarized(c.result)) {
-        let rendered = render_diarized_timeline(&items);
-        if !rendered.is_empty() {
-            text = rendered;
-        }
-    } else if !items.is_empty() && has_overlap_chunks {
-        let use_speaker_lines = chunks.iter().any(|c| {
-            c.result
-                .text
-                .lines()
-                .next()
-                .is_some_and(|line| parse_speaker_prefix(line.trim()).is_some())
-        });
-        let rendered = render_timed_text(&items, &inline_chunks, use_speaker_lines);
-        if !rendered.is_empty() {
-            text = rendered;
+    if gaps.is_empty() {
+        if !items.is_empty() && chunks.iter().any(|c| is_stamped_diarized(c.result)) {
+            let rendered = render_diarized_timeline(&items);
+            if !rendered.is_empty() {
+                text = rendered;
+            }
+        } else if !items.is_empty() && has_overlap_chunks {
+            let use_speaker_lines = chunks.iter().any(|c| {
+                c.result
+                    .text
+                    .lines()
+                    .next()
+                    .is_some_and(|line| parse_speaker_prefix(line.trim()).is_some())
+            });
+            let rendered = render_timed_text(&items, &inline_chunks, use_speaker_lines);
+            if !rendered.is_empty() {
+                text = rendered;
+            }
         }
     }
 
     let normalized = items.iter().any(|i| i.correction.is_some());
+    let multi_chunk = chunks.len() > 1;
     let timestamp_source = if items.is_empty() {
         None
+    } else if !gaps.is_empty() {
+        Some("partial")
     } else if normalized {
         Some("normalized")
     } else {
         Some("native")
     };
-    let timeline = items
+    let mut timeline: Vec<Value> = items
         .iter()
         .map(|i| {
             let source = if i.correction.is_some() {
@@ -1029,6 +1052,9 @@ pub fn merge(chunks: &[ChunkIn]) -> Merged {
             });
             if let Some(speaker) = &i.speaker {
                 v["speaker_id"] = json!(speaker);
+                if multi_chunk {
+                    v["speaker_scope"] = json!("chunk");
+                }
             }
             if let Some(corr) = i.correction {
                 v["timestamp_correction"] = match corr {
@@ -1064,6 +1090,10 @@ pub fn merge(chunks: &[ChunkIn]) -> Merged {
             v
         })
         .collect();
+    if !gaps.is_empty() {
+        timeline.extend(gaps);
+        timeline.sort_by_key(|row| (row["start_ms"].as_i64(), row["end_ms"].as_i64()));
+    }
     let segments = items
         .into_iter()
         .map(|i| Segment {
@@ -1081,7 +1111,7 @@ pub fn merge(chunks: &[ChunkIn]) -> Merged {
         },
         timeline,
         timestamp_source,
-        needs_alignment: false,
+        needs_alignment,
     }
 }
 
@@ -1211,6 +1241,12 @@ mod tests {
         let m = merge(&[chunk(0, 0, 16_000, &b), chunk(1, 16_000, 32_000, &a)]);
         assert!(m.needs_alignment);
         assert_eq!(m.transcript.language, None);
+        assert_eq!(m.timestamp_source, Some("partial"));
+        assert_eq!(m.timeline.len(), 2);
+        assert_eq!(m.timeline[0]["timestamp_source"], "native");
+        assert_eq!(m.timeline[0]["text"], "hallo");
+        assert_eq!(m.timeline[1]["timestamp_source"], "missing");
+        assert_eq!(m.timeline[1]["text"], "hello");
     }
 
     #[test]

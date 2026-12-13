@@ -163,7 +163,7 @@ export function TranscriptCard(props: TranscriptCardProps) {
                             <Trash2 aria-hidden="true" /> {tr("common.action.delete")}
                         </Button>
                     </div>
-                    {noTimestamps ? (
+                    {noTimestamps && !timed ? (
                         <p className="text-xs text-muted-foreground">
                             {tr("recording.transcript.noTimestamps")}
                         </p>
@@ -304,7 +304,9 @@ function Timeline({
 }) {
     const player = usePlayer();
     const ms = (player?.time ?? 0) * 1000;
-    const activeIndex = segments.findIndex((s) => ms >= s.start_ms && ms < s.end_ms);
+    const activeIndex = segments.findIndex(
+        (s) => s.timestamp_source !== "missing" && ms >= s.start_ms && ms < s.end_ms,
+    );
     const activeRef = useRef<HTMLLIElement | null>(null);
     // A citation names the rows it covers by their index, so exactly those rows are marked.
     const citedRange =
@@ -340,8 +342,21 @@ function Timeline({
             onTouchMove={onManualScroll}
         >
             {segments.map((seg, i) => {
-                const active = i === activeIndex;
                 const cited = citedRange !== null && i >= citedRange.first && i <= citedRange.last;
+                if (seg.timestamp_source === "missing") {
+                    return (
+                        <li
+                            key={`gap-${i}`}
+                            data-testid="transcript-segment"
+                            data-cited={cited ? "true" : undefined}
+                            tabIndex={i === citedIndex ? -1 : undefined}
+                            className="px-2 py-1.5 pl-[5.25rem] text-[15px] leading-7 text-foreground data-[cited=true]:bg-primary/10"
+                        >
+                            {seg.text}
+                        </li>
+                    );
+                }
+                const active = i === activeIndex;
                 return (
                     <li
                         key={`${seg.start_ms}-${i}`}
@@ -361,7 +376,15 @@ function Timeline({
                         >
                             <span className="w-16 shrink-0 pt-[3px] text-xs tabular-nums text-muted-foreground">{timecode(seg.start_ms)}</span>
                             <span className="min-w-0 text-[15px] leading-7 text-foreground">
-                                {seg.speaker_id ? <SpeakerLabel name={seg.speaker_id} /> : null}
+                                {seg.speaker_id ? (
+                                    <SpeakerLabel
+                                        name={
+                                            seg.speaker_scope === "chunk" && seg.chunk_index !== undefined
+                                                ? `${seg.speaker_id} · ${seg.chunk_index + 1}`
+                                                : seg.speaker_id
+                                        }
+                                    />
+                                ) : null}
                                 {seg.text}
                             </span>
                         </button>
