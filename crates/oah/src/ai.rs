@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 use crate::AppState;
 use crate::error::{ApiResult, AppError};
 
+pub(crate) mod budget;
+
 pub const OPENAI_BASE: &str = "https://api.openai.com/v1";
 pub const GEMINI_BASE: &str = "https://generativelanguage.googleapis.com/v1beta";
 const GEMINI_OFFICIAL_HOST: &str = "generativelanguage.googleapis.com";
