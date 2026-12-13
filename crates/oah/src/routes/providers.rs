@@ -546,7 +546,8 @@ async fn update(
     let next_base = non_empty(body.base_url);
     let mut capabilities = read_capabilities(&row)?;
     if next_key.is_some()
-        || effective_base != resolve_effective_base(&row.provider, row.base_url.clone())
+        || resolve_effective_base(&row.provider, next_base.clone())
+            != resolve_effective_base(&row.provider, row.base_url.clone())
     {
         capabilities.retain(|capability| capability.source == Source::Custom);
         for capability in &mut capabilities {
@@ -1823,6 +1824,78 @@ mod tests {
             resolve_effective_base("OpenRouter", Some("https://proxy.example/v1".into())),
             implicit
         );
+    }
+
+    #[tokio::test]
+    async fn saving_the_same_gemini_proxy_preserves_discovery_and_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::for_tests(dir.path());
+        config.multi_user = false;
+        let state = AppState::new(config, crate::db::open_memory().await.unwrap());
+        let user = CurrentUser {
+            id: "u".into(),
+            email: "u@example.test".into(),
+            name: None,
+            session_id: "session".into(),
+        };
+        sqlx::query("INSERT INTO users (id, email, created_at, updated_at) VALUES (?, ?, 0, 0)")
+            .bind(&user.id)
+            .bind(&user.email)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        let proxy = "http://localhost:8080";
+        let Json(created) = create(
+            State(state.clone()),
+            user.clone(),
+            Json(
+                serde_json::from_value(json!({
+                    "provider": "Google Gemini",
+                    "baseUrl": proxy,
+                    "apiKey": "test-key",
+                    "enhancementModel": "gemini-2.5-flash",
+                }))
+                .unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+        let id = created["provider"]["id"].as_str().unwrap().to_owned();
+        let row = find(&state.db, &user.id, &id).await.unwrap().unwrap();
+        let mut record = Capability::preset("Google Gemini", "gemini-2.5-flash", false);
+        record.source = Source::Catalog;
+        record.discovered = true;
+        save_discoveries(&state, &user.id, &row, vec![record.clone()])
+            .await
+            .unwrap();
+        let row = find(&state.db, &user.id, &id).await.unwrap().unwrap();
+        record.verified = true;
+        save_discoveries(&state, &user.id, &row, vec![record.clone()])
+            .await
+            .unwrap();
+        let row = find(&state.db, &user.id, &id).await.unwrap().unwrap();
+        assert!(read_capabilities(&row).unwrap().contains(&record));
+        for (base, preserved) in [
+            (proxy, true),
+            ("http://localhost:8080/v1beta", true),
+            ("http://localhost:8081", false),
+        ] {
+            let Json(result) = update(
+                State(state.clone()),
+                user.clone(),
+                Path(id.clone()),
+                Json(serde_json::from_value(json!({"baseUrl": base})).unwrap()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(result, json!({"success": true}));
+            let row = find(&state.db, &user.id, &id).await.unwrap().unwrap();
+            assert_eq!(
+                read_capabilities(&row).unwrap().contains(&record),
+                preserved,
+                "{base}"
+            );
+        }
     }
 
     #[tokio::test]
