@@ -946,30 +946,30 @@ struct AutoNameSpec<'a> {
     encrypted_title: &'a str,
     title_source: &'a str,
     mode: &'a str,
-    ext: &'a str,
+    old_ext: &'a str,
+    new_ext: &'a str,
     stem: &'a str,
 }
 
-/// Computes the un-numbered canonical base stem when `stem` still follows an automatic naming
-/// pattern for `mode`, or `None` if the user renamed the file.
+/// Computes the un-numbered canonical destination base stem when `stem` still follows an automatic
+/// naming pattern for `mode` under `old_ext`, or `None` if the user renamed the file.
 async fn automatic_base_stem(state: &AppState, spec: AutoNameSpec<'_>) -> Option<String> {
     let day = date_stem(spec.start).await;
-    let title = strip_extension(
-        &safe_name(&title_of(state, spec.encrypted_title), spec.id),
-        spec.ext,
-    );
+    let raw_title = safe_name(&title_of(state, spec.encrypted_title), spec.id);
+    let old_title = strip_extension(&raw_title, spec.old_ext);
+    let new_title = strip_extension(&raw_title, spec.new_ext);
     match spec.mode {
         "date" => is_numbered(spec.stem, &day).then_some(day),
         "ai" => {
-            if spec.title_source == "ai" && is_numbered(spec.stem, &title) {
-                Some(title)
+            if spec.title_source == "ai" && is_numbered(spec.stem, &old_title) {
+                Some(new_title)
             } else if is_numbered(spec.stem, &day) {
                 Some(day)
             } else {
                 None
             }
         }
-        _ => is_numbered(spec.stem, &title).then_some(title),
+        _ => is_numbered(spec.stem, &old_title).then_some(new_title),
     }
 }
 
@@ -1029,7 +1029,8 @@ async fn normalize_opus_exports(
                 encrypted_title: &encrypted_title,
                 title_source: &title_source,
                 mode,
-                ext: "ogg",
+                old_ext: "opus",
+                new_ext: "ogg",
                 stem: &stem,
             },
         )
@@ -1480,7 +1481,6 @@ async fn count_failure(state: &AppState, user_id: &str, id: &str, now: i64) {
 }
 
 /// Streaming lowercase hex SHA-256 of a local regular file without following symlinks.
-#[cfg(test)]
 pub(crate) async fn file_sha256(path: &Path) -> Option<String> {
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || {
@@ -1557,8 +1557,9 @@ async fn reexport_outdated(
             continue;
         };
         let path = PathBuf::from(&stored_path);
-        let ext = export_ext(format, &ext_of(&stored_path));
-        if ext_of(&stored_path) == ext {
+        let old_ext = ext_of(&stored_path);
+        let ext = export_ext(format, &old_ext);
+        if old_ext == ext {
             continue;
         }
         if !crate::local_folder::is_in_folder(&path, folder)
@@ -1569,7 +1570,8 @@ async fn reexport_outdated(
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()).map(str::to_owned) else {
             continue;
         };
-        // Only a file still under the automatic name is replaced, dropping any stale `(N)` suffix.
+        // Recognize the existing automatic name with the stored export's extension, then derive
+        // the destination stem with the new extension (e.g. `Meeting.ogg.mp3` -> `Meeting.ogg`).
         let Some(base_stem) = automatic_base_stem(
             state,
             AutoNameSpec {
@@ -1578,7 +1580,8 @@ async fn reexport_outdated(
                 encrypted_title: &encrypted_title,
                 title_source: &title_source,
                 mode,
-                ext: &ext,
+                old_ext: &old_ext,
+                new_ext: &ext,
                 stem: &stem,
             },
         )
@@ -2998,6 +3001,59 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(&dest).unwrap(), b"concurrent-arrival");
         assert_eq!(std::fs::read(&backup).unwrap(), b"original-backup");
+    }
+
+    #[tokio::test]
+    async fn reexport_outdated_recognizes_title_ending_in_target_extension() {
+        let (state, dir) = desktop_state(json!({})).await;
+        let folder = dir.path().join("out");
+        std::fs::create_dir_all(&folder).unwrap();
+
+        let src = fixture();
+        store_audio(&state, "u/meeting-ogg.mp3", &src).await;
+        let old_mp3 = folder.join("Meeting.ogg.mp3");
+        let old_sha = copy_and_sha256(&src, &old_mp3).await.unwrap();
+
+        sqlx::query(
+            "INSERT INTO recordings (id, user_id, device_sn, plaud_file_id, filename, duration, start_time, end_time, \
+             filesize, file_md5, storage_type, storage_path, downloaded_at, plaud_version, is_trash, created_at, \
+             updated_at, title_source, auto_export_eligible, auto_export_path, auto_export_sha256) \
+             VALUES ('rec-ext-title', 'u', 'SN-1', 'rec-ext-title', ?, 3000, 1_792_305_000_000, 1_792_305_003_000, 10, '', \
+             'local', 'u/meeting-ogg.mp3', 0, '1', 0, 1000, 1000, 'original', 1, ?, ?)",
+        )
+        .bind(state.config.field_key.encrypt("Meeting.ogg"))
+        .bind(state.config.field_key.encrypt(&old_mp3.to_string_lossy()))
+        .bind(&old_sha)
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+        set_settings(
+            &state,
+            json!({
+                "autoExport": true,
+                "autoExportFolder": folder.to_string_lossy(),
+                "autoExportFormat": "ogg",
+                "autoExportTitleMode": "original",
+            }),
+        )
+        .await;
+
+        auto_export_at(&state, 1_860_000_000_000).await.unwrap();
+
+        let new_ogg = folder.join("Meeting.ogg");
+        assert!(new_ogg.exists());
+        assert!(!old_mp3.exists());
+        let saved_enc: String = sqlx::query_scalar(
+            "SELECT auto_export_path FROM recordings WHERE id = 'rec-ext-title'",
+        )
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert_eq!(
+            decrypt_path(&state, &saved_enc).as_deref(),
+            Some(new_ogg.to_string_lossy().as_ref())
+        );
     }
 
     #[cfg(target_os = "macos")]

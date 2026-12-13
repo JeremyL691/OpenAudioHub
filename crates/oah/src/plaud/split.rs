@@ -2898,218 +2898,6 @@ pub(crate) async fn execute_consolidate(
             .collect();
         clear_settle_ids_in(&mut *tx, user_id, &settle_ids, now).await?;
 
-        // Publish the staged desktop export only after every SQL mutation in the transaction
-        // succeeded. Overwrites move the verified original into a recoverable backup until COMMIT;
-        // brand-new siblings use atomic non-overwriting publish.
-        let mut created_sibling_export: Option<PathBuf> = None;
-        let mut overwritten_backup: Option<(
-            PathBuf,
-            PathBuf,
-            Option<crate::export::auto::FileSnapshot>,
-        )> = None;
-        let mut final_published_dest: Option<PathBuf> = None;
-
-        if let Some(plan) = export_publish_plan {
-            match plan {
-                ExportPublishPlan::OverwriteVerified {
-                    src,
-                    dest,
-                    expected_snapshot,
-                    orig_idx,
-                    folder,
-                    target_stem,
-                    target_ext,
-                    mut avoid,
-                } => {
-                    let still_unchanged = prepared_export.as_ref().is_some_and(|prep| {
-                        crate::export::auto::verified_file_unchanged(
-                            &dest,
-                            &prep.verified[orig_idx].orig_file,
-                            expected_snapshot,
-                        )
-                    });
-                    if !still_unchanged {
-                        // Original export changed in place right before replacement: leave it
-                        // untouched and publish under a fresh non-clashing filename instead.
-                        avoid.insert(crate::export::auto::canonical_target_key(&dest));
-                        let actual_dest = match crate::export::auto::publish_unique_no_overwrite(
-                            &src,
-                            &folder,
-                            &target_stem,
-                            &target_ext,
-                            None,
-                            &avoid,
-                        )
-                        .await
-                        {
-                            Ok(dest) => dest,
-                            Err(e) => {
-                                tx.rollback().await?;
-                                return Err(sqlx::Error::Io(e));
-                            }
-                        };
-                        if let Some(prep) = prepared_export.as_mut() {
-                            prep.staged.disarm();
-                        }
-                        let actual_enc = state
-                            .config
-                            .field_key
-                            .encrypt(&actual_dest.to_string_lossy());
-                        if let Err(e) = sqlx::query(
-                            "UPDATE recordings SET auto_export_path = ? WHERE id = ? AND user_id = ?",
-                        )
-                        .bind(&actual_enc)
-                        .bind(&survivor.id)
-                        .bind(user_id)
-                        .execute(&mut *tx)
-                        .await
-                        {
-                            let _ = tokio::fs::remove_file(&actual_dest).await;
-                            let _ = tx.rollback().await;
-                            return Err(e);
-                        }
-                        created_sibling_export = Some(actual_dest.clone());
-                        final_published_dest = Some(actual_dest);
-                    } else {
-                        let backup =
-                            folder.join(format!(".plaud-backup-{}.partial", ids::token_hex(8)));
-                        if let Err(e) = tokio::fs::rename(&dest, &backup).await {
-                            tx.rollback().await?;
-                            return Err(sqlx::Error::Io(e));
-                        }
-                        if let Err(e) =
-                            crate::export::auto::publish_no_overwrite(&src, &dest).await
-                        {
-                            if let Err(re) =
-                                crate::export::auto::restore_backup_no_overwrite(&backup, &dest)
-                                    .await
-                            {
-                                tracing::warn!(
-                                    backup = %backup.display(),
-                                    target = %dest.display(),
-                                    error = %re,
-                                    "could not restore consolidation export backup without overwriting"
-                                );
-                            }
-                            tracing::warn!(
-                                recording = %survivor.id,
-                                error = %e,
-                                "atomic replacement of desktop auto-export failed; rolling back split consolidation"
-                            );
-                            tx.rollback().await?;
-                            return Err(sqlx::Error::Io(e));
-                        }
-                        crate::export::auto::clear_hidden_flag(&dest);
-                        let published_snap = crate::export::auto::file_snapshot_nofollow(&dest);
-                        if let Some(prep) = prepared_export.as_mut() {
-                            prep.staged.disarm();
-                        }
-                        overwritten_backup = Some((backup, dest.clone(), published_snap));
-                        final_published_dest = Some(dest);
-                    }
-                }
-                ExportPublishPlan::NewSibling {
-                    src,
-                    folder,
-                    target_stem,
-                    target_ext,
-                    preferred,
-                    avoid,
-                } => {
-                    let actual_dest = match crate::export::auto::publish_unique_no_overwrite(
-                        &src,
-                        &folder,
-                        &target_stem,
-                        &target_ext,
-                        Some(&preferred),
-                        &avoid,
-                    )
-                    .await
-                    {
-                        Ok(dest) => dest,
-                        Err(e) => {
-                            tracing::warn!(
-                                recording = %survivor.id,
-                                error = %e,
-                                "publishing desktop auto-export sibling failed; rolling back split consolidation"
-                            );
-                            tx.rollback().await?;
-                            return Err(sqlx::Error::Io(e));
-                        }
-                    };
-                    if let Some(prep) = prepared_export.as_mut() {
-                        prep.staged.disarm();
-                    }
-                    if !crate::export::auto::same_file_identity_or_key(&actual_dest, &preferred) {
-                        let actual_enc = state
-                            .config
-                            .field_key
-                            .encrypt(&actual_dest.to_string_lossy());
-                        if let Err(e) = sqlx::query(
-                            "UPDATE recordings SET auto_export_path = ? WHERE id = ? AND user_id = ?",
-                        )
-                        .bind(&actual_enc)
-                        .bind(&survivor.id)
-                        .bind(user_id)
-                        .execute(&mut *tx)
-                        .await
-                        {
-                            let _ = tokio::fs::remove_file(&actual_dest).await;
-                            let _ = tx.rollback().await;
-                            return Err(e);
-                        }
-                    }
-                    created_sibling_export = Some(actual_dest.clone());
-                    final_published_dest = Some(actual_dest);
-                }
-            }
-        }
-
-        if let Err(e) = tx.commit().await {
-            if let Some((backup, dest, published_snap)) = overwritten_backup {
-                if published_snap.is_some()
-                    && crate::export::auto::file_snapshot_nofollow(&dest) == published_snap
-                {
-                    let _ = tokio::fs::remove_file(&dest).await;
-                }
-                if let Err(re) =
-                    crate::export::auto::restore_backup_no_overwrite(&backup, &dest).await
-                {
-                    tracing::warn!(
-                        backup = %backup.display(),
-                        target = %dest.display(),
-                        error = %re,
-                        "could not restore consolidation export backup after commit failure without overwriting"
-                    );
-                }
-            } else if let Some(sibling) = created_sibling_export {
-                let _ = tokio::fs::remove_file(sibling).await;
-            }
-            return Err(e);
-        }
-
-        if let Some((backup, _, _)) = overwritten_backup {
-            let _ = tokio::fs::remove_file(&backup).await;
-        }
-
-        // Unlink obsolete/duplicate export paths before releasing `local_folder::lock()` so a
-        // watcher sharing `autoExportFolder == localStorageFolder` cannot import them as duplicates.
-        for (old_export, old_snap, orig_idx) in paths_to_unlink_in_lock {
-            let is_final = final_published_dest.as_deref().is_some_and(|dest| {
-                crate::export::auto::same_file_identity_or_key(&old_export, dest)
-            });
-            let still_unchanged = prepared_export.as_ref().is_some_and(|prep| {
-                crate::export::auto::verified_file_unchanged(
-                    &old_export,
-                    &prep.verified[orig_idx].orig_file,
-                    old_snap,
-                )
-            });
-            if !is_final && still_unchanged {
-                let _ = tokio::fs::remove_file(old_export).await;
-            }
-        }
-
         let old_storage_objects: Vec<(String, String)> = existing_positions
             .iter()
             .map(|&pos| match &segs[pos] {
@@ -3118,11 +2906,252 @@ pub(crate) async fn execute_consolidate(
             })
             .collect();
 
-        Ok(CommitAction::Committed {
-            had_oah_work,
-            superseded_pipeline_ids,
-            old_storage_objects,
-        })
+        // Run export publish, SQLite COMMIT, and rollback/cleanup in a detached task so an outer
+        // sync deadline cannot cancel the future mid-publish before COMMIT or rollback completes.
+        let commit_state = state.clone();
+        let commit_survivor_id = survivor.id.clone();
+        let commit_user_id = user_id.to_owned();
+        let commit_prepared = prepared_export.take();
+        let commit_task = tokio::spawn(async move {
+            let _folder_guard = _folder_guard;
+            let mut prepared_export = commit_prepared;
+            let mut created_sibling_export: Option<PathBuf> = None;
+            let mut overwritten_backup: Option<(
+                PathBuf,
+                PathBuf,
+                Option<crate::export::auto::FileSnapshot>,
+            )> = None;
+            let mut final_published_dest: Option<PathBuf> = None;
+
+            if let Some(plan) = export_publish_plan {
+                match plan {
+                    ExportPublishPlan::OverwriteVerified {
+                        src,
+                        dest,
+                        expected_snapshot,
+                        orig_idx,
+                        folder,
+                        target_stem,
+                        target_ext,
+                        mut avoid,
+                    } => {
+                        let still_unchanged = prepared_export.as_ref().is_some_and(|prep| {
+                            crate::export::auto::verified_file_unchanged(
+                                &dest,
+                                &prep.verified[orig_idx].orig_file,
+                                expected_snapshot,
+                            )
+                        });
+                        if !still_unchanged {
+                            // Original export changed in place right before replacement: leave it
+                            // untouched and publish under a fresh non-clashing filename instead.
+                            avoid.insert(crate::export::auto::canonical_target_key(&dest));
+                            let actual_dest = match crate::export::auto::publish_unique_no_overwrite(
+                                &src,
+                                &folder,
+                                &target_stem,
+                                &target_ext,
+                                None,
+                                &avoid,
+                            )
+                            .await
+                            {
+                                Ok(dest) => dest,
+                                Err(e) => {
+                                    tx.rollback().await?;
+                                    return Err(sqlx::Error::Io(e));
+                                }
+                            };
+                            if let Some(prep) = prepared_export.as_mut() {
+                                prep.staged.disarm();
+                            }
+                            let actual_enc = commit_state
+                                .config
+                                .field_key
+                                .encrypt(&actual_dest.to_string_lossy());
+                            if let Err(e) = sqlx::query(
+                                "UPDATE recordings SET auto_export_path = ? WHERE id = ? AND user_id = ?",
+                            )
+                            .bind(&actual_enc)
+                            .bind(&commit_survivor_id)
+                            .bind(&commit_user_id)
+                            .execute(&mut *tx)
+                            .await
+                            {
+                                let _ = tokio::fs::remove_file(&actual_dest).await;
+                                let _ = tx.rollback().await;
+                                return Err(e);
+                            }
+                            created_sibling_export = Some(actual_dest.clone());
+                            final_published_dest = Some(actual_dest);
+                        } else {
+                            let backup = folder.join(format!(
+                                ".plaud-backup-{}.partial",
+                                ids::token_hex(8)
+                            ));
+                            if let Err(e) = tokio::fs::rename(&dest, &backup).await {
+                                tx.rollback().await?;
+                                return Err(sqlx::Error::Io(e));
+                            }
+                            if let Err(e) =
+                                crate::export::auto::publish_no_overwrite(&src, &dest).await
+                            {
+                                if let Err(re) = crate::export::auto::restore_backup_no_overwrite(
+                                    &backup, &dest,
+                                )
+                                .await
+                                {
+                                    tracing::warn!(
+                                        backup = %backup.display(),
+                                        target = %dest.display(),
+                                        error = %re,
+                                        "could not restore consolidation export backup without overwriting"
+                                    );
+                                }
+                                tracing::warn!(
+                                    recording = %commit_survivor_id,
+                                    error = %e,
+                                    "atomic replacement of desktop auto-export failed; rolling back split consolidation"
+                                );
+                                tx.rollback().await?;
+                                return Err(sqlx::Error::Io(e));
+                            }
+                            crate::export::auto::clear_hidden_flag(&dest);
+                            let published_snap = crate::export::auto::file_snapshot_nofollow(&dest);
+                            if let Some(prep) = prepared_export.as_mut() {
+                                prep.staged.disarm();
+                            }
+                            overwritten_backup = Some((backup, dest.clone(), published_snap));
+                            final_published_dest = Some(dest);
+                        }
+                    }
+                    ExportPublishPlan::NewSibling {
+                        src,
+                        folder,
+                        target_stem,
+                        target_ext,
+                        preferred,
+                        avoid,
+                    } => {
+                        let actual_dest = match crate::export::auto::publish_unique_no_overwrite(
+                            &src,
+                            &folder,
+                            &target_stem,
+                            &target_ext,
+                            Some(&preferred),
+                            &avoid,
+                        )
+                        .await
+                        {
+                            Ok(dest) => dest,
+                            Err(e) => {
+                                tracing::warn!(
+                                    recording = %commit_survivor_id,
+                                    error = %e,
+                                    "publishing desktop auto-export sibling failed; rolling back split consolidation"
+                                );
+                                tx.rollback().await?;
+                                return Err(sqlx::Error::Io(e));
+                            }
+                        };
+                        if let Some(prep) = prepared_export.as_mut() {
+                            prep.staged.disarm();
+                        }
+                        if !crate::export::auto::same_file_identity_or_key(&actual_dest, &preferred)
+                        {
+                            let actual_enc = commit_state
+                                .config
+                                .field_key
+                                .encrypt(&actual_dest.to_string_lossy());
+                            if let Err(e) = sqlx::query(
+                                "UPDATE recordings SET auto_export_path = ? WHERE id = ? AND user_id = ?",
+                            )
+                            .bind(&actual_enc)
+                            .bind(&commit_survivor_id)
+                            .bind(&commit_user_id)
+                            .execute(&mut *tx)
+                            .await
+                            {
+                                let _ = tokio::fs::remove_file(&actual_dest).await;
+                                let _ = tx.rollback().await;
+                                return Err(e);
+                            }
+                        }
+                        created_sibling_export = Some(actual_dest.clone());
+                        final_published_dest = Some(actual_dest);
+                    }
+                }
+            }
+
+            if let Err(e) = tx.commit().await {
+                if let Some((backup, dest, published_snap)) = overwritten_backup {
+                    if published_snap.is_some()
+                        && crate::export::auto::file_snapshot_nofollow(&dest) == published_snap
+                    {
+                        let _ = tokio::fs::remove_file(&dest).await;
+                    }
+                    if let Err(re) =
+                        crate::export::auto::restore_backup_no_overwrite(&backup, &dest).await
+                    {
+                        tracing::warn!(
+                            backup = %backup.display(),
+                            target = %dest.display(),
+                            error = %re,
+                            "could not restore consolidation export backup after commit failure without overwriting"
+                        );
+                    }
+                } else if let Some(sibling) = created_sibling_export {
+                    let _ = tokio::fs::remove_file(sibling).await;
+                }
+                return Err(e);
+            }
+
+            if let Some((backup, _, _)) = overwritten_backup {
+                let _ = tokio::fs::remove_file(&backup).await;
+            }
+
+            // Unlink obsolete/duplicate export paths before releasing `local_folder::lock()` so a
+            // watcher sharing `autoExportFolder == localStorageFolder` cannot import them as duplicates.
+            for (old_export, old_snap, orig_idx) in paths_to_unlink_in_lock {
+                let is_final = final_published_dest.as_deref().is_some_and(|dest| {
+                    crate::export::auto::same_file_identity_or_key(&old_export, dest)
+                });
+                let still_unchanged = prepared_export.as_ref().is_some_and(|prep| {
+                    crate::export::auto::verified_file_unchanged(
+                        &old_export,
+                        &prep.verified[orig_idx].orig_file,
+                        old_snap,
+                    )
+                });
+                if !is_final && still_unchanged {
+                    let _ = tokio::fs::remove_file(old_export).await;
+                }
+            }
+
+            drop(prepared_export);
+            drop(_folder_guard);
+
+            for (kind, path) in old_storage_objects {
+                if let Err(e) = commit_state.storage.delete(&kind, &path).await {
+                    tracing::warn!(recording = %commit_survivor_id, error = %e, "deleting superseded split audio failed");
+                }
+            }
+            for job_id in superseded_pipeline_ids {
+                let _ = tokio::fs::remove_dir_all(
+                    commit_state.config.storage_root.join(".pipeline").join(job_id),
+                )
+                .await;
+            }
+
+            Ok::<CommitAction, sqlx::Error>(CommitAction::Committed {
+                had_oah_work,
+                superseded_pipeline_ids: Vec::new(),
+                old_storage_objects: Vec::new(),
+            })
+        });
+        commit_task
+            .await
+            .map_err(|e| sqlx::Error::Io(std::io::Error::other(e.to_string())))?
     }
     .await;
 
@@ -3888,10 +3917,11 @@ mod tests {
         let p1_bytes = tokio::fs::read(&p1_stored).await.unwrap();
         let p2_bytes = tokio::fs::read(&p2_stored).await.unwrap();
 
-        // Simulate out-of-order upload: Part 2 arrived first -> exported as `2026-11-24.ogg`;
-        // Part 1 arrived 10 min later -> exported as `2026-11-24 (2).ogg`.
-        let p2_export = shared_dir.join("2026-11-24.ogg");
-        let p1_export = shared_dir.join("2026-11-24 (2).ogg");
+        // Simulate out-of-order upload: Part 2 arrived first -> exported as `<day>.ogg`;
+        // Part 1 arrived 10 min later -> exported as `<day> (2).ogg`.
+        let day_label = local_day_key(BASE_START).unwrap();
+        let p2_export = shared_dir.join(format!("{day_label}.ogg"));
+        let p1_export = shared_dir.join(format!("{day_label} (2).ogg"));
         tokio::fs::write(&p2_export, &p2_bytes).await.unwrap();
         tokio::fs::write(&p1_export, &p1_bytes).await.unwrap();
 
@@ -3920,7 +3950,7 @@ mod tests {
 
         let enc_p1_exp = state.config.field_key.encrypt(&p1_export.to_string_lossy());
         let enc_p2_exp = state.config.field_key.encrypt(&p2_export.to_string_lossy());
-        let enc_date = state.config.field_key.encrypt("2026-11-24");
+        let enc_date = state.config.field_key.encrypt(&day_label);
 
         sqlx::query(
             "INSERT INTO recordings (id, user_id, device_sn, plaud_file_id, filename, duration, start_time, end_time, \
