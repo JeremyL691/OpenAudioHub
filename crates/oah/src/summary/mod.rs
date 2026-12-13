@@ -155,6 +155,7 @@ fn failure(code: Option<String>, message: Option<String>) -> AppError {
         Some("AI_PROVIDER_NOT_CONFIGURED") => {
             (StatusCode::BAD_REQUEST, "AI_PROVIDER_NOT_CONFIGURED")
         }
+        Some("AI_AUTH_FAILED") => (StatusCode::BAD_GATEWAY, "AI_AUTH_FAILED"),
         Some("AI_PROVIDER_API_ERROR") => (StatusCode::BAD_GATEWAY, "AI_PROVIDER_API_ERROR"),
         Some("UPSTREAM_BAD_RESPONSE") => (StatusCode::BAD_GATEWAY, "UPSTREAM_BAD_RESPONSE"),
         _ => return AppError::internal(message),

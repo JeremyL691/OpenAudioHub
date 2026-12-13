@@ -186,12 +186,13 @@ pub async fn run(
             code: "INVALID_INPUT",
             message: "Transcribe the recording first".to_owned(),
         })?;
-    let provider = ai::enhancement_provider(state, user_id)
+    let mut provider = ai::enhancement_provider(state, user_id)
         .await?
         .ok_or_else(|| Failed {
             code: "AI_PROVIDER_NOT_CONFIGURED",
             message: "No AI provider can make summaries.".to_owned(),
         })?;
+    provider.session_id = Some(format!("oah-summary-{recording_id}"));
     let settings = routes::settings::effective(state, user_id).await?;
     let template = prompts::template(&settings, &plan.prompt_id);
     let reply = summarize(&provider, &template, &transcript, duration, &plan.language).await?;

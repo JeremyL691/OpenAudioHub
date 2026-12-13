@@ -68,19 +68,17 @@ export const PRESETS: Preset[] = [
             "gemini-2.5-flash",
             "gemini-2.5-pro",
             "gemini-2.5-flash-lite",
-            "gemini-2.0-flash",
         ],
-        enhancementModel: "gemini-3.8-flash",
+        enhancementModel: "gemini-2.5-flash",
         enhancementModels: [
+            "gemini-2.5-flash",
+            "gemini-2.5-pro",
+            "gemini-2.5-flash-lite",
             "gemini-3.8-flash",
             "gemini-3.8-pro",
             "gemini-4-argon",
             "gemini-3.5-flash-lite",
             "gemini-3.6-flash",
-            "gemini-2.5-flash",
-            "gemini-2.5-pro",
-            "gemini-2.5-flash-lite",
-            "gemini-2.0-flash",
         ],
         keyPlaceholder: "AIza...",
         canTranscribe: true,
@@ -114,7 +112,7 @@ export const PRESETS: Preset[] = [
         name: "ElevenLabs",
         baseUrl: "https://api.elevenlabs.io/v1",
         model: "scribe_v2",
-        models: ["scribe_v2", "scribe_v2_realtime", "scribe_v2_medical", "scribe_v1"],
+        models: ["scribe_v2", "scribe_v2_medical", "scribe_v1"],
         keyPlaceholder: "sk_...",
         canTranscribe: true,
         canEnhance: false,
@@ -124,20 +122,9 @@ export const PRESETS: Preset[] = [
         name: "Groq",
         baseUrl: "https://api.groq.com/openai/v1",
         model: "whisper-large-v3-turbo",
-        models: [
-            "whisper-large-v3-turbo",
-            "whisper-large-v3",
-            "distil-whisper-large-v3-en",
-        ],
+        models: ["whisper-large-v3-turbo", "whisper-large-v3"],
         enhancementModel: "llama-3.3-70b-versatile",
-        enhancementModels: [
-            "llama-3.3-70b-versatile",
-            "llama-3.1-8b-instant",
-            "meta-llama/llama-4-scout-17b-16e-instruct",
-            "meta-llama/llama-4-maverick-17b-128e-instruct",
-            "deepseek-r1-distill-llama-70b",
-            "qwen-qwq-32b",
-        ],
+        enhancementModels: ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"],
         keyPlaceholder: "gsk_...",
         canTranscribe: true,
         canEnhance: true,
@@ -166,7 +153,7 @@ export const PRESETS: Preset[] = [
     },
     {
         name: "Together AI",
-        baseUrl: "https://api.together.xyz/v1",
+        baseUrl: "https://api.together.ai/v1",
         model: "openai/whisper-large-v3",
         models: [
             "openai/whisper-large-v3",
@@ -192,9 +179,6 @@ export const PRESETS: Preset[] = [
             "google/gemini-2.5-flash",
             "google/gemini-2.5-flash-lite",
             "google/gemini-2.5-pro",
-            "openai/gpt-4o-mini-transcribe",
-            "openai/whisper-large-v3-turbo",
-            "openai/gpt-4o-audio-preview",
         ],
         enhancementModel: "google/gemini-2.5-flash",
         enhancementModels: [
@@ -226,17 +210,18 @@ export const PRESETS: Preset[] = [
         name: "LM Studio",
         baseUrl: "http://localhost:1234/v1",
         model: "",
-        modelPlaceholder: DEFAULT_TRANSCRIBE_PLACEHOLDER,
-        keyPlaceholder: "lm-studio",
-        canTranscribe: true,
+        modelPlaceholder: DEFAULT_ENHANCE_PLACEHOLDER,
+        keyPlaceholder: "Optional for localhost",
+        canTranscribe: false,
         canEnhance: true,
+        note: "LM Studio is chat only. It cannot transcribe audio.",
     },
     {
         name: "Ollama",
         baseUrl: "http://localhost:11434/v1",
         model: "",
         modelPlaceholder: DEFAULT_TRANSCRIBE_PLACEHOLDER,
-        keyPlaceholder: "ollama",
+        keyPlaceholder: "Optional for localhost",
         canTranscribe: true,
         canEnhance: true,
     },
@@ -252,6 +237,41 @@ export const PRESETS: Preset[] = [
 ];
 
 const CUSTOM_MODEL = "__custom__";
+
+function isValidHttpBaseUrl(raw: string): boolean {
+    const trimmed = raw.trim();
+    if (!trimmed) return false;
+    try {
+        const url = new URL(trimmed);
+        return (
+            (url.protocol === "http:" || url.protocol === "https:") &&
+            !url.username &&
+            !url.password &&
+            Boolean(url.hostname)
+        );
+    } catch {
+        return false;
+    }
+}
+
+function sameUrlOrigin(a: string, b: string): boolean {
+    try {
+        return new URL(a.trim()).origin === new URL(b.trim()).origin;
+    } catch {
+        return false;
+    }
+}
+
+function isLocalhostUrl(raw: string): boolean {
+    try {
+        const url = new URL(raw.trim());
+        if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+        const host = url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+        return host === "localhost" || host.endsWith(".localhost") || host === "127.0.0.1" || host === "::1";
+    } catch {
+        return false;
+    }
+}
 
 function presetFor(name: string): Preset | undefined {
     return PRESETS.find((p) => p.name === name);
@@ -772,20 +792,40 @@ function ProviderDialog({ mode, existing, hasDefaultInColumn, onClose, onSaved }
     const availablePresets = PRESETS.filter((p) => (mode === "transcription" ? p.canTranscribe : p.canEnhance));
     const preset = presetFor(provider);
     const keyText = apiKey.trim();
+    const rawBaseUrl = baseUrl.trim();
+    const requiresExplicitBase = provider === "Custom" || (Boolean(provider) && !preset?.baseUrl);
+    const effectiveBaseUrl = rawBaseUrl || preset?.baseUrl || "";
+    const baseUrlReady = requiresExplicitBase
+        ? isValidHttpBaseUrl(rawBaseUrl)
+        : !rawBaseUrl || isValidHttpBaseUrl(rawBaseUrl);
+    const existingEffectiveBaseUrl = existing
+        ? (existing.baseUrl?.trim() || initialPreset?.baseUrl || "")
+        : "";
+    const originChanged = Boolean(
+        existing &&
+            effectiveBaseUrl &&
+            existingEffectiveBaseUrl &&
+            !sameUrlOrigin(existingEffectiveBaseUrl, effectiveBaseUrl),
+    );
+    const canReuseStoredKey = Boolean(existing && !originChanged);
+    const keyOptional = (provider === "Ollama" || provider === "LM Studio") && isLocalhostUrl(effectiveBaseUrl);
 
     const staticModels = mode === "transcription" ? preset?.models : preset?.enhancementModels;
 
     const refreshModels = async () => {
+        if (!provider || !baseUrlReady || (!canReuseStoredKey && !keyText && !keyOptional)) {
+            return;
+        }
         setRefreshing(true);
         setRefreshResult(null);
         try {
             const { models } = await api<{ models: { id: string }[] }>("/api/settings/ai/providers/models", {
                 method: "POST",
                 json: {
-                    id: existing?.id,
+                    id: canReuseStoredKey ? existing?.id : undefined,
                     provider,
                     apiKey: keyText || undefined,
-                    baseUrl: baseUrl.trim(),
+                    baseUrl: rawBaseUrl,
                     kind: mode === "transcription" ? "audio" : "chat",
                     refresh: true,
                 },
@@ -814,6 +854,7 @@ function ProviderDialog({ mode, existing, hasDefaultInColumn, onClose, onSaved }
         const defaultForRole =
             mode === "transcription" ? (next?.model ?? "") : (next?.enhancementModel ?? next?.model ?? "");
         setProvider(name);
+        setApiKey("");
         setBaseUrl(next?.baseUrl ?? "");
         setModel(defaultForRole);
         setCustomModel(false);
@@ -822,17 +863,20 @@ function ProviderDialog({ mode, existing, hasDefaultInColumn, onClose, onSaved }
     };
 
     const test = async () => {
+        if (!provider || !baseUrlReady || (!canReuseStoredKey && !keyText && !keyOptional)) {
+            return;
+        }
         setTesting(true);
         setResult(null);
         try {
             const body: Record<string, unknown> = {
                 provider,
-                baseUrl: baseUrl.trim(),
+                baseUrl: rawBaseUrl,
                 model: model.trim(),
                 kind: mode === "transcription" ? "transcription" : "chat",
             };
             if (keyText) body.apiKey = keyText;
-            if (existing) body.id = existing.id;
+            if (existing && canReuseStoredKey) body.id = existing.id;
             const answer = await api<TestAnswer>("/api/settings/ai/providers/test", { method: "POST", json: body });
             setResult(resultText(answer));
         } catch (err) {
@@ -844,10 +888,14 @@ function ProviderDialog({ mode, existing, hasDefaultInColumn, onClose, onSaved }
 
     const save = async () => {
         if (!existing) {
-            if (!provider || !keyText) {
+            if (!provider || (!keyText && !keyOptional)) {
                 toast.error(t("settings.providers.providerRequired"));
                 return;
             }
+        }
+        if (!baseUrlReady) {
+            toast.error(t("settings.providers.saveFailed"));
+            return;
         }
         setSaving(true);
         try {
@@ -916,7 +964,7 @@ function ProviderDialog({ mode, existing, hasDefaultInColumn, onClose, onSaved }
     const showList = modelOptions.length > 0;
     const modelHint = showList
         ? t("settings.providers.modelHintList")
-        : provider && !existing && !keyText
+        : provider && !canReuseStoredKey && !keyText && !keyOptional
           ? t("settings.providers.modelHintNeedKey")
           : undefined;
 
@@ -1036,7 +1084,13 @@ function ProviderDialog({ mode, existing, hasDefaultInColumn, onClose, onSaved }
                             <Button
                                 variant="secondary"
                                 className="px-3"
-                                disabled={refreshing || saving || !provider || (!existing && !keyText)}
+                                disabled={
+                                    refreshing ||
+                                    saving ||
+                                    !provider ||
+                                    !baseUrlReady ||
+                                    (!canReuseStoredKey && !keyText && !keyOptional)
+                                }
                                 onClick={() => void refreshModels()}
                             >
                                 {refreshing ? <Spinner label={t("settings.providers.refreshingModels")} /> : null}
@@ -1055,7 +1109,7 @@ function ProviderDialog({ mode, existing, hasDefaultInColumn, onClose, onSaved }
                             variant="secondary"
                             className="px-3"
                             data-testid="provider-test-connection"
-                            disabled={testing || !provider || (!existing && !keyText)}
+                            disabled={testing || !provider || !baseUrlReady || (!canReuseStoredKey && !keyText && !keyOptional)}
                             onClick={() => void test()}
                         >
                             {testing ? <Spinner label={t("settings.providers.testingConnection")} /> : null}
@@ -1090,7 +1144,12 @@ function ProviderDialog({ mode, existing, hasDefaultInColumn, onClose, onSaved }
                     <Button variant="secondary" className="h-10 flex-1 sm:h-9" onClick={onClose}>
                         {t("common.action.cancel")}
                     </Button>
-                    <Button variant="primary" className="h-10 flex-1 sm:h-9" disabled={saving || refreshing} onClick={() => void save()}>
+                    <Button
+                        variant="primary"
+                        className="h-10 flex-1 sm:h-9"
+                        disabled={saving || refreshing || !baseUrlReady}
+                        onClick={() => void save()}
+                    >
                         {saving ? <Spinner label={t("settings.providers.saving")} /> : null}
                         {existing ? t("settings.providers.updateProvider") : t("settings.providers.addProvider")}
                     </Button>
@@ -1108,7 +1167,16 @@ function PromptsTab() {
     const { t } = useI18n();
     const { settings, save, isSaving } = useSettings();
     const ids = useId();
-    const config: SummaryPromptConfig = settings.titleGenerationPrompt ?? DEFAULT_TITLE_CONFIG;
+    const rawTitleConfig = settings.titleGenerationPrompt;
+    const config: SummaryPromptConfig =
+        typeof rawTitleConfig === "string"
+            ? { selectedPrompt: rawTitleConfig.trim() || "default", customPrompts: [] }
+            : rawTitleConfig && typeof rawTitleConfig === "object"
+              ? {
+                    selectedPrompt: rawTitleConfig.selectedPrompt || "default",
+                    customPrompts: Array.isArray(rawTitleConfig.customPrompts) ? rawTitleConfig.customPrompts : [],
+                }
+              : DEFAULT_TITLE_CONFIG;
     const [viewing, setViewing] = useState<{ title: string; description?: string; text: string } | null>(null);
     const [editor, setEditor] = useState<{ prompt: CustomPrompt | null } | null>(null);
     const [deleting, setDeleting] = useState<CustomPrompt | null>(null);

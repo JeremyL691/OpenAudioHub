@@ -58,10 +58,29 @@ fn string_list(value: Option<&Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Strips `<think>...</think>` reasoning blocks (case-insensitive) emitted by reasoning models.
+pub fn strip_think_blocks(raw: &str) -> String {
+    let mut current = raw.to_owned();
+    loop {
+        let lower = current.to_ascii_lowercase();
+        let Some(start) = lower.find("<think>") else {
+            break;
+        };
+        let search_from = start + "<think>".len();
+        let Some(rel_end) = lower[search_from..].find("</think>") else {
+            break;
+        };
+        let end = search_from + rel_end + "</think>".len();
+        current.replace_range(start..end, "");
+    }
+    current.trim().to_owned()
+}
+
 /// A JSON object reply gives its `summary`, `keyPoints` and `actionItems`. Any other reply
 /// is the summary as written.
 pub fn parse_reply(raw: &str) -> Reply {
-    let body = strip_fences(raw);
+    let cleaned = strip_think_blocks(raw);
+    let body = strip_fences(&cleaned);
     if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(body)
         && let Some(summary) = map
             .get("summary")
@@ -96,7 +115,8 @@ fn strip_label(s: &str) -> &str {
 /// One clean line of plain text, or `None` when nothing usable is left. A JSON answer
 /// contributes its `title` field, never its raw text.
 pub fn clean_title(reply: &str) -> Option<String> {
-    let body = strip_fences(reply);
+    let cleaned = strip_think_blocks(reply);
+    let body = strip_fences(&cleaned);
     let raw = if body.starts_with('{') {
         serde_json::from_str::<Value>(body)
             .ok()?
@@ -246,6 +266,17 @@ mod tests {
         assert!(r.key_points.is_empty() && r.action_items.is_empty());
         let r = parse_reply("{\"other\": 1}");
         assert_eq!(r.summary, "{\"other\": 1}");
+    }
+
+    #[test]
+    fn think_blocks_are_stripped_from_summaries_and_titles() {
+        let summary_raw = "<think>\nLet me analyze the transcript.\n</think>\n```json\n{\"summary\":\"Final note.\",\"keyPoints\":[\"Point\"]}\n```";
+        let r = parse_reply(summary_raw);
+        assert_eq!(r.summary, "Final note.");
+        assert_eq!(r.key_points, vec!["Point"]);
+
+        let title_raw = "<THINK>brainstorming options</THINK>\n{\"title\": \"Sprint Review\"}";
+        assert_eq!(clean_title(title_raw).as_deref(), Some("Sprint Review"));
     }
 
     #[test]

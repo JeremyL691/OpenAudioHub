@@ -50,7 +50,8 @@ The data folder is `~/Library/Application Support/OpenAudioHub`. Open it from th
 | `secrets.json` | The encryption key, `ENCRYPTION_KEY`. See [Keep a copy of your keys](#keep-a-copy-of-your-keys). |
 | `config.json` | Window and launch settings. The app writes it. Do not edit it while the app runs. |
 | `openaudiohub.env` | Your optional settings file. See [Settings file](#settings-file). |
-| `main.log` | The app log. When it reaches 5 MB, it moves to `main.log.1`. |
+| `main.log` | The desktop shell log. When it reaches 5 MB, it moves to `main.log.1`. |
+| `server.log` | The embedded server log. When it reaches 5 MB, it moves to `server.log.1`. |
 
 Deleting the app does not delete the data folder.
 
@@ -70,7 +71,7 @@ The menu bar icon has these items, in this order:
 
 1. **Open OpenAudioHub**: opens the window.
 2. **Open Data Folder**: opens the data folder in Finder.
-3. **Open Logs Folder**: opens the same data folder. The log is `main.log` in it.
+3. **Open Logs Folder**: opens the same data folder. The logs are `main.log` and `server.log` in it.
 4. **Edit Configuration…**: opens `openaudiohub.env`. The app creates the file first if it is missing.
 5. **Export Keys…**: saves a copy of `secrets.json`.
 6. **Launch at Login**: a check box. See [Launch at login](#launch-at-login).

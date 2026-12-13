@@ -52,8 +52,17 @@ function load(model: string, onPercent: (percent: number) => void) {
     return ready;
 }
 
+function normalizeLanguage(language: string | null): string | null {
+    if (!language) return null;
+    const trimmed = language.trim().toLowerCase();
+    if (!trimmed || trimmed === "auto") return null;
+    const primary = trimmed.split(/[-_]/, 1)[0] ?? "";
+    return /^[a-z]{2}$/.test(primary) ? primary : null;
+}
+
 async function transcribe(request: AsrRequest): Promise<void> {
-    const { id, samples, model, language } = request;
+    const { id, samples, model } = request;
+    const language = normalizeLanguage(request.language);
     const post = (m: AsrMessage) => self.postMessage(m);
     try {
         const asr = await load(model, (percent) => post({ id, type: "progress", stage: "model", percent }));

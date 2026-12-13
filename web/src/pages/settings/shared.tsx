@@ -74,7 +74,7 @@ export interface UserSettings {
     transcriptMode: "plaud_only" | "keep_both";
     preferredTranscriptSource: "plaud" | "openaudiohub";
     summaryPrompt?: SummaryPromptConfig | null;
-    titleGenerationPrompt?: SummaryPromptConfig | null;
+    titleGenerationPrompt?: SummaryPromptConfig | string | null;
     emailNotifications: boolean;
     notificationEmail: string | null;
     barkNotifications: boolean;

@@ -235,7 +235,9 @@ fn apply(
 ) -> ApiResult<()> {
     let stored_value = match field {
         "summaryPrompt" if is_summary_prompt(value) => key.encrypt_json(value),
-        "titleGenerationPrompt" if value.is_string() => key.encrypt_json(value),
+        "titleGenerationPrompt" if value.is_string() || is_summary_prompt(value) => {
+            key.encrypt_json(value)
+        }
         "summaryPrompt" | "titleGenerationPrompt" if !value.is_null() => {
             return Err(invalid(field));
         }

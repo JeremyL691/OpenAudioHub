@@ -51,12 +51,33 @@ export function ChatPanel({ recordingId, source, onCitation, onClose, className 
     const chat = useChat(recordingId, source);
     const [draft, setDraft] = useState("");
     const [busy, setBusy] = useState(false);
+    const [savingPreference, setSavingPreference] = useState(false);
     const [providers, setProviders] = useState<ChatProviderOption[]>([]);
     const [confirmClear, setConfirmClear] = useState(false);
     const [showJump, setShowJump] = useState(false);
     const listRef = useRef<HTMLDivElement | null>(null);
     const stick = useRef(true);
     const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+    const desiredPrefRef = useRef<{ providerId: string; model: string; effort: string } | null>(null);
+    const queuedPatchRef = useRef<{ providerId: string; model: string; effort: string } | null>(null);
+    const flushTokenRef = useRef(0);
+    const flushingTokenRef = useRef<number | null>(null);
+    const mountedRef = useRef(true);
+
+    useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+            mountedRef.current = false;
+        };
+    }, []);
+
+    useEffect(() => {
+        flushTokenRef.current += 1;
+        desiredPrefRef.current = null;
+        queuedPatchRef.current = null;
+        flushingTokenRef.current = null;
+        setSavingPreference(false);
+    }, [recordingId]);
 
     useEffect(() => {
         api<{ providers: ChatProviderOption[] }>("/api/settings/ai/providers")
@@ -64,36 +85,87 @@ export function ChatPanel({ recordingId, source, onCitation, onClose, className 
                 setProviders(
                     answer.providers
                         .filter((row) => row.provider !== "ElevenLabs")
-                        .map((row) => ({ id: row.id, provider: row.provider, baseUrl: row.baseUrl, defaultModel: row.defaultModel })),
+                        .map((row) => ({
+                            id: row.id,
+                            provider: row.provider,
+                            baseUrl: row.baseUrl,
+                            defaultModel: row.defaultModel,
+                            enhancementModel: row.enhancementModel ?? null,
+                            isDefaultEnhancement: Boolean(row.isDefaultEnhancement),
+                        })),
                 );
             })
             .catch(() => setProviders([]));
     }, []);
 
     const preference = chat.data?.preference;
-    const providerId = preference?.providerId ?? providers[0]?.id ?? "";
+    const defaultProvider = useMemo(
+        () => providers.find((row) => row.isDefaultEnhancement) ?? providers[0],
+        [providers],
+    );
+    const providerId = preference?.providerId ?? defaultProvider?.id ?? "";
     const effort = preference?.effort ?? "default";
-    const model = preference?.model ?? providers.find((row) => row.id === providerId)?.defaultModel ?? "";
-    const providerName = preference?.provider ?? providers.find((row) => row.id === providerId)?.provider ?? null;
+    const selectedProvider = providers.find((row) => row.id === providerId);
+    const model = preference?.model ?? selectedProvider?.enhancementModel ?? selectedProvider?.defaultModel ?? "";
+    const providerName = preference?.provider ?? selectedProvider?.provider ?? null;
+    const latestServerPrefRef = useRef({ providerId, model, effort });
+    latestServerPrefRef.current = { providerId, model, effort };
 
     const savePreference = useCallback(
         async (patch: { providerId?: string; model?: string; effort?: string }) => {
+            const targetRecordingId = recordingId;
+            const sessionToken = flushTokenRef.current;
+            const base = desiredPrefRef.current ?? latestServerPrefRef.current;
+            const nextIntent = {
+                providerId: patch.providerId ?? base.providerId,
+                model: patch.model ?? (patch.providerId !== undefined ? "" : base.model),
+                effort: patch.effort ?? base.effort,
+            };
+            desiredPrefRef.current = nextIntent;
+            queuedPatchRef.current = nextIntent;
+            if (flushingTokenRef.current === sessionToken) return;
+            flushingTokenRef.current = sessionToken;
+            setSavingPreference(true);
             try {
-                await api(`/api/recordings/${encodeURIComponent(recordingId)}/chat`, {
-                    method: "PATCH",
-                    json: {
-                        providerId: patch.providerId ?? providerId,
-                        // A new provider starts from its own default model.
-                        model: patch.model ?? (patch.providerId ? "" : model),
-                        effort: patch.effort ?? effort,
-                    },
-                });
-            } catch {
-                toast.error(t("recording.chat.saveFailed"));
+                while (
+                    queuedPatchRef.current &&
+                    mountedRef.current &&
+                    flushTokenRef.current === sessionToken
+                ) {
+                    while (
+                        queuedPatchRef.current &&
+                        mountedRef.current &&
+                        flushTokenRef.current === sessionToken
+                    ) {
+                        const payload = queuedPatchRef.current;
+                        queuedPatchRef.current = null;
+                        try {
+                            await api(`/api/recordings/${encodeURIComponent(targetRecordingId)}/chat`, {
+                                method: "PATCH",
+                                json: payload,
+                            });
+                        } catch {
+                            toast.error(t("recording.chat.saveFailed"));
+                        }
+                    }
+                    if (!mountedRef.current || flushTokenRef.current !== sessionToken) {
+                        break;
+                    }
+                    await chat.reload();
+                }
+            } finally {
+                if (flushingTokenRef.current === sessionToken) {
+                    flushingTokenRef.current = null;
+                }
+                if (flushTokenRef.current === sessionToken && !queuedPatchRef.current) {
+                    desiredPrefRef.current = null;
+                }
+                if (mountedRef.current && flushTokenRef.current === sessionToken) {
+                    setSavingPreference(false);
+                }
             }
-            await chat.reload();
         },
-        [chat, effort, model, providerId, recordingId, t],
+        [chat, recordingId, t],
     );
 
     const running = chat.data?.activeTurn ?? null;
@@ -103,7 +175,7 @@ export function ChatPanel({ recordingId, source, onCitation, onClose, className 
 
     const send = async (text?: string) => {
         const question = (text ?? draft).trim();
-        if (!question || busy) return;
+        if (!question || busy || savingPreference) return;
         if (question.length > MAX_QUESTION) {
             toast.error(t("recording.chat.tooLong", { max: MAX_QUESTION }));
             return;
@@ -212,7 +284,7 @@ export function ChatPanel({ recordingId, source, onCitation, onClose, className 
                                                 key={key}
                                                 type="button"
                                                 data-testid="chat-suggestion"
-                                                disabled={busy}
+                                                disabled={busy || savingPreference}
                                                 onClick={() => void send(t(key))}
                                                 className="rounded-xl border border-border/70 bg-card px-3 py-2.5 text-left text-sm text-foreground transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50"
                                             >
@@ -236,9 +308,11 @@ export function ChatPanel({ recordingId, source, onCitation, onClose, className 
                                     recordingId={recordingId}
                                     turn={turn}
                                     liveText={turn.id === running?.id ? liveText : null}
-                                    anotherRunning={running !== null && running.id !== turn.id}
+                                    anotherRunning={(running !== null && running.id !== turn.id) || savingPreference}
                                     onCitation={onCitation}
-                                    onRetry={() => void chat.retry(turn.id)}
+                                    onRetry={() => {
+                                        if (!savingPreference) void chat.retry(turn.id);
+                                    }}
                                 />
                             ))}
                         </div>
@@ -274,9 +348,9 @@ export function ChatPanel({ recordingId, source, onCitation, onClose, className 
                             if (running) void chat.stop(running.id);
                         }}
                         running={running !== null}
-                        sending={busy}
+                        sending={busy || savingPreference}
                         disabled={chat.data?.blockedReason === "noTranscript"}
-                        canAsk={canAsk}
+                        canAsk={canAsk && !savingPreference}
                         textareaRef={textareaRef}
                         picker={
                             <ModelPicker

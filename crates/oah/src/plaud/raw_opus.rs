@@ -801,7 +801,10 @@ async fn repair_one_recording(
             let dest = state.config.storage_root.join(&new_key);
             (new_key, dest)
         } else {
-            let dest = unique_ogg_path(parent, stem).await;
+            let empty = std::collections::HashSet::new();
+            let dest =
+                crate::export::auto::unique_path_avoiding(parent, stem, "ogg", &empty, &empty)
+                    .await;
             (dest.to_string_lossy().into_owned(), dest)
         };
 
@@ -811,6 +814,7 @@ async fn repair_one_recording(
                 "could not move repaired Ogg/Opus file into place: {e}"
             ));
         }
+        crate::export::auto::clear_hidden_flag(&dest_path);
 
         let updated = match sqlx::query(
             "UPDATE recordings SET storage_path = ?, filesize = ?, file_md5 = ?, \
@@ -893,7 +897,9 @@ async fn repair_auto_export(
         return Ok(());
     }
 
-    // Verify that the exported `.mp3` holds this recording's exact raw Opus packets, not another file.
+    // Verify outside the folder lock that the exported `.mp3` is a regular file (no symlink)
+    // holding this recording's exact raw Opus packets, keeping the descriptor open so its inode
+    // identity cannot be recycled before the lock recheck.
     let ogg_for_hash = repaired_ogg.to_path_buf();
     let expected_hash = tokio::task::spawn_blocking(move || hash_ogg_opus_packets(&ogg_for_hash))
         .await
@@ -903,15 +909,25 @@ async fn repair_auto_export(
         return Ok(());
     };
     let probe_path = export_path.clone();
-    let matches_recording = tokio::task::spawn_blocking(move || {
-        raw_file_matches_packet_hash(&probe_path, &expected_hash)
+    let verified_old = tokio::task::spawn_blocking(move || {
+        let (file, before) = match crate::export::auto::open_regular_nofollow(&probe_path) {
+            Ok(pair) => pair,
+            Err(_) => return Ok::<_, std::io::Error>(None),
+        };
+        if raw_file_matches_packet_hash(&probe_path, &expected_hash)?
+            && crate::export::auto::verified_file_unchanged(&probe_path, &file, before)
+        {
+            Ok(Some((file, before)))
+        } else {
+            Ok(None)
+        }
     })
     .await
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())?;
-    if !matches_recording {
+    let Some((old_file, old_snap)) = verified_old else {
         return Ok(());
-    }
+    };
 
     let Some(folder) = export_path.parent() else {
         return Ok(());
@@ -936,10 +952,13 @@ async fn repair_auto_export(
 
     if format == "original" || format == "ogg" {
         let tmp = folder.join(format!(".repair-export-{}.partial", ids::token_hex(8)));
-        if let Err(e) = tokio::fs::copy(repaired_ogg, &tmp).await {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(format!("could not copy repaired Ogg/Opus export: {e}"));
-        }
+        let sha = match crate::export::auto::copy_and_sha256(repaired_ogg, &tmp).await {
+            Ok(sha) => sha,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(format!("could not copy repaired Ogg/Opus export: {e}"));
+            }
+        };
 
         let _folder_guard = crate::local_folder::lock().await;
         let current_export: Option<String> = match sqlx::query_scalar(
@@ -955,38 +974,47 @@ async fn repair_auto_export(
                 return Err(e.to_string());
             }
         };
-        if current_export.as_deref() != Some(encrypted_export.as_str())
-            || !tokio::fs::try_exists(&export_path).await.unwrap_or(false)
+        if current_export.as_deref() != Some(encrypted_export.as_str()) {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Ok(());
+        }
+
+        let excluded = std::collections::HashSet::from([recording_id]);
+        let claimed = match crate::export::auto::claimed_paths_except(
+            &state.db, state, user_id, &excluded, None,
+        )
+        .await
         {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Ok(());
+            Ok(c) => c,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(e);
+            }
+        };
+        let can_unlink_old = !claimed.contains_identity(&export_path, old_snap.identity)
+            && crate::export::auto::verified_file_unchanged(&export_path, &old_file, old_snap);
+        let mut avoid = claimed.keys;
+        if !can_unlink_old {
+            avoid.insert(crate::export::auto::canonical_target_key(&export_path));
         }
-
-        let recheck_path = export_path.clone();
-        let still_matches = matches!(
-            tokio::task::spawn_blocking(move || {
-                raw_file_matches_packet_hash(&recheck_path, &expected_hash)
-            })
-            .await,
-            Ok(Ok(true))
-        );
-        if !still_matches {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Ok(());
-        }
-
-        let sha = crate::export::auto::file_sha256(&tmp).await;
-        let dest = unique_ogg_path(folder, stem).await;
-        if let Err(e) = tokio::fs::rename(&tmp, &dest).await {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(format!("could not move repaired Ogg/Opus export: {e}"));
-        }
+        let base_stem = crate::export::auto::strip_clash_number_suffix(stem);
+        let dest = match crate::export::auto::publish_unique_no_overwrite(
+            &tmp, folder, base_stem, "ogg", None, &avoid,
+        )
+        .await
+        {
+            Ok(dest) => dest,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(format!("could not move repaired Ogg/Opus export: {e}"));
+            }
+        };
         let updated = match sqlx::query(
             "UPDATE recordings SET auto_export_path = ?, auto_export_sha256 = ?, updated_at = ? \
              WHERE id = ? AND auto_export_path = ? AND deleted_at IS NULL",
         )
         .bind(state.config.field_key.encrypt(&dest.to_string_lossy()))
-        .bind(sha)
+        .bind(&sha)
         .bind(now_ms())
         .bind(recording_id)
         .bind(&encrypted_export)
@@ -1000,7 +1028,12 @@ async fn repair_auto_export(
             }
         };
         if updated.rows_affected() == 1 {
-            let _ = tokio::fs::remove_file(&export_path).await;
+            if can_unlink_old
+                && !crate::export::auto::same_file_identity_or_key(&export_path, &dest)
+                && crate::export::auto::verified_file_unchanged(&export_path, &old_file, old_snap)
+            {
+                let _ = tokio::fs::remove_file(&export_path).await;
+            }
             tracing::info!(
                 recording = %recording_id,
                 export_path = %dest.display(),
@@ -1010,11 +1043,24 @@ async fn repair_auto_export(
             let _ = tokio::fs::remove_file(&dest).await;
         }
     } else {
-        let tmp = folder.join(format!(".repair-export-{}.mp3.partial", ids::token_hex(8)));
-        if !media::to_mp3(&state.config.ffmpeg, repaired_ogg, &tmp).await {
-            let _ = tokio::fs::remove_file(&tmp).await;
+        let local_tmp_dir = crate::export::auto::local_temp_dir(state)
+            .await
+            .map_err(|e| format!("could not create local staging dir: {e}"))?;
+        let local_mp3 = local_tmp_dir.join(format!("repair-export-{}.mp3", ids::token_hex(8)));
+        if !media::to_mp3(&state.config.ffmpeg, repaired_ogg, &local_mp3).await {
+            let _ = tokio::fs::remove_file(&local_mp3).await;
             return Err("could not transcode repaired Ogg/Opus export to mp3".into());
         }
+        let tmp = folder.join(format!(".repair-export-{}.mp3.partial", ids::token_hex(8)));
+        let copy_res = crate::export::auto::copy_and_sha256(&local_mp3, &tmp).await;
+        let _ = tokio::fs::remove_file(&local_mp3).await;
+        let sha = match copy_res {
+            Ok(sha) => sha,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(format!("could not copy repaired mp3 export: {e}"));
+            }
+        };
 
         let _folder_guard = crate::local_folder::lock().await;
         let current_export: Option<String> = match sqlx::query_scalar(
@@ -1030,46 +1076,119 @@ async fn repair_auto_export(
                 return Err(e.to_string());
             }
         };
-        if current_export.as_deref() != Some(encrypted_export.as_str())
-            || !tokio::fs::try_exists(&export_path).await.unwrap_or(false)
-        {
+        if current_export.as_deref() != Some(encrypted_export.as_str()) {
             let _ = tokio::fs::remove_file(&tmp).await;
             return Ok(());
         }
 
-        let recheck_path = export_path.clone();
-        let still_matches = matches!(
-            tokio::task::spawn_blocking(move || {
-                raw_file_matches_packet_hash(&recheck_path, &expected_hash)
-            })
-            .await,
-            Ok(Ok(true))
-        );
-        if !still_matches {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Ok(());
-        }
-
-        let sha = crate::export::auto::file_sha256(&tmp).await;
-        if let Err(e) = tokio::fs::rename(&tmp, &export_path).await {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(format!("could not replace repaired mp3 export: {e}"));
-        }
-        let _ = sqlx::query(
-            "UPDATE recordings SET auto_export_sha256 = ?, updated_at = ? \
-             WHERE id = ? AND auto_export_path = ? AND deleted_at IS NULL",
+        let excluded = std::collections::HashSet::from([recording_id]);
+        let claimed = match crate::export::auto::claimed_paths_except(
+            &state.db, state, user_id, &excluded, None,
         )
-        .bind(sha)
-        .bind(now_ms())
-        .bind(recording_id)
-        .bind(&encrypted_export)
-        .execute(&state.db)
-        .await;
-        tracing::info!(
-            recording = %recording_id,
-            export_path = %export_path.display(),
-            "repaired auto-exported raw Opus file as valid .mp3"
-        );
+        .await
+        {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(e);
+            }
+        };
+
+        let can_replace_in_place = !claimed.contains_identity(&export_path, old_snap.identity)
+            && crate::export::auto::verified_file_unchanged(&export_path, &old_file, old_snap);
+
+        if can_replace_in_place {
+            let backup = folder.join(format!(".repair-backup-{}.mp3.partial", ids::token_hex(8)));
+            if let Err(e) = tokio::fs::rename(&export_path, &backup).await {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(format!("could not stage backup of raw mp3 export: {e}"));
+            }
+            if let Err(e) = crate::export::auto::publish_no_overwrite(&tmp, &export_path).await {
+                if let Err(re) =
+                    crate::export::auto::restore_backup_no_overwrite(&backup, &export_path).await
+                {
+                    tracing::warn!(
+                        backup = %backup.display(),
+                        target = %export_path.display(),
+                        error = %re,
+                        "could not restore raw mp3 export backup without overwriting"
+                    );
+                }
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(format!("could not replace repaired mp3 export: {e}"));
+            }
+            crate::export::auto::clear_hidden_flag(&export_path);
+            let published_snap = crate::export::auto::file_snapshot_nofollow(&export_path);
+            let update_res = sqlx::query(
+                "UPDATE recordings SET auto_export_sha256 = ?, updated_at = ? \
+                 WHERE id = ? AND auto_export_path = ? AND deleted_at IS NULL",
+            )
+            .bind(&sha)
+            .bind(now_ms())
+            .bind(recording_id)
+            .bind(&encrypted_export)
+            .execute(&state.db)
+            .await;
+            match update_res {
+                Ok(done) if done.rows_affected() == 1 => {
+                    let _ = tokio::fs::remove_file(&backup).await;
+                    tracing::info!(
+                        recording = %recording_id,
+                        export_path = %export_path.display(),
+                        "repaired auto-exported raw Opus file as valid .mp3"
+                    );
+                }
+                _ => {
+                    if published_snap.is_some()
+                        && crate::export::auto::file_snapshot_nofollow(&export_path)
+                            == published_snap
+                    {
+                        let _ = tokio::fs::remove_file(&export_path).await;
+                    }
+                    if let Err(re) =
+                        crate::export::auto::restore_backup_no_overwrite(&backup, &export_path)
+                            .await
+                    {
+                        tracing::warn!(
+                            backup = %backup.display(),
+                            target = %export_path.display(),
+                            error = %re,
+                            "could not restore raw mp3 export backup after db update failure"
+                        );
+                    }
+                }
+            }
+        } else {
+            let mut avoid = claimed.keys;
+            avoid.insert(crate::export::auto::canonical_target_key(&export_path));
+            let base_stem = crate::export::auto::strip_clash_number_suffix(stem);
+            let dest = match crate::export::auto::publish_unique_no_overwrite(
+                &tmp, folder, base_stem, "mp3", None, &avoid,
+            )
+            .await
+            {
+                Ok(dest) => dest,
+                Err(e) => {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    return Err(format!("could not publish repaired mp3 export: {e}"));
+                }
+            };
+            let updated = sqlx::query(
+                "UPDATE recordings SET auto_export_path = ?, auto_export_sha256 = ?, updated_at = ? \
+                 WHERE id = ? AND auto_export_path = ? AND deleted_at IS NULL",
+            )
+            .bind(state.config.field_key.encrypt(&dest.to_string_lossy()))
+            .bind(&sha)
+            .bind(now_ms())
+            .bind(recording_id)
+            .bind(&encrypted_export)
+            .execute(&state.db)
+            .await
+            .map_err(|e| e.to_string())?;
+            if updated.rows_affected() != 1 {
+                let _ = tokio::fs::remove_file(&dest).await;
+            }
+        }
     }
 
     Ok(())
@@ -1215,22 +1334,6 @@ async fn free_local_ogg_key(state: &AppState, user_id: &str, stem: &str) -> Resu
         }
     }
     Err("no free file name for repaired Ogg/Opus recording".into())
-}
-
-async fn unique_ogg_path(folder: &Path, stem: &str) -> PathBuf {
-    let mut n = 1usize;
-    loop {
-        let name = if n == 1 {
-            format!("{stem}.ogg")
-        } else {
-            format!("{stem} ({n}).ogg")
-        };
-        let candidate = folder.join(name);
-        if !tokio::fs::try_exists(&candidate).await.unwrap_or(false) {
-            return candidate;
-        }
-        n += 1;
-    }
 }
 
 #[cfg(test)]

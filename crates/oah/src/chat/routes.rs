@@ -321,7 +321,10 @@ async fn read(
         "generation": conversation.as_ref().map(|chat| chat.generation).unwrap_or(0),
         "revision": source.as_ref().map(|s| s.revision.hash.clone()),
         "preference": {
-            "providerId": preference.provider_id,
+            "providerId": preference
+                .provider_id
+                .clone()
+                .or_else(|| provider.as_ref().map(|p| p.id.clone())),
             "provider": provider.as_ref().map(|p| p.name.clone()).or(preference.provider),
             "model": model,
             "effort": preference.effort.map(EffortChoice::as_str),
@@ -539,7 +542,9 @@ async fn ask(
     };
     let (effort, _known) = run::resolve_effort(effort_choice, &provider.name, &model);
     // The model chosen for this conversation is the one asked, not the provider's saved default.
-    provider.model = Some(model);
+    provider.model = Some(model.clone());
+    provider.enhancement_model = Some(model);
+    provider.session_id = Some(format!("oah-chat-{}", chat.id));
     let history = history(&state, &chat.id, &source.revision.hash).await?;
     run::spawn(
         state.clone(),
@@ -885,7 +890,9 @@ async fn retry(
         .clone()
         .unwrap_or_else(|| provider.chat_model());
     let (effort, _known) = run::resolve_effort(effort_choice, &provider.name, &model);
-    provider.model = Some(model);
+    provider.model = Some(model.clone());
+    provider.enhancement_model = Some(model);
+    provider.session_id = Some(format!("oah-chat-{}", chat.id));
     let history = history(&state, &chat.id, &source.revision.hash).await?;
     run::spawn(
         state.clone(),

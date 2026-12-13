@@ -17,6 +17,17 @@ const INACTIVITY_MS = 3 * 60 * 1000;
 const TRANSCRIBE_BASE_MS = 5 * 60 * 1000;
 const TRANSCRIBE_MS_PER_AUDIO_SECOND = 2_000;
 const STALLED_MESSAGE = "Browser transcription stopped responding. Try again.";
+const UNDECODABLE_MESSAGE =
+    "This browser could not decode the recording audio. Try a transcription provider instead.";
+
+/** Normalizes a language tag to a two-letter ISO-639-1 code expected by Whisper and the server. */
+export function normalizeBrowserLanguage(language: string | null | undefined): string | null {
+    if (!language) return null;
+    const trimmed = language.trim().toLowerCase();
+    if (!trimmed || trimmed === "auto") return null;
+    const primary = trimmed.split(/[-_]/, 1)[0] ?? "";
+    return /^[a-z]{2}$/.test(primary) ? primary : null;
+}
 
 export type BrowserAsrStage =
     | { stage: "decode" }
@@ -116,14 +127,31 @@ async function recordingDurationMs(recordingId: string): Promise<number> {
     }
 }
 
-async function decode(recordingId: string): Promise<Float32Array> {
-    if ((await recordingDurationMs(recordingId)) > MAX_RECORDING_MS) throw new Error(TOO_LONG_MESSAGE);
-    const res = await fetch(`/api/recordings/${encodeURIComponent(recordingId)}/audio`, { credentials: "same-origin" });
-    if (!res.ok) throw new Error("Could not download the audio.");
-    const bytes = await res.arrayBuffer();
+async function decodeAudioBuffer(bytes: ArrayBuffer): Promise<AudioBuffer> {
     // An offline context resamples to its own rate while decoding.
     const context = new OfflineAudioContext(1, 1, SAMPLE_RATE);
-    const audio = await context.decodeAudioData(bytes);
+    return context.decodeAudioData(bytes);
+}
+
+async function decode(recordingId: string): Promise<Float32Array> {
+    if ((await recordingDurationMs(recordingId)) > MAX_RECORDING_MS) throw new Error(TOO_LONG_MESSAGE);
+    const encodedId = encodeURIComponent(recordingId);
+    const res = await fetch(`/api/recordings/${encodedId}/audio`, { credentials: "same-origin" });
+    if (!res.ok) throw new Error("Could not download the audio.");
+    const bytes = await res.arrayBuffer();
+    let audio: AudioBuffer;
+    try {
+        audio = await decodeAudioBuffer(bytes);
+    } catch {
+        // Safari and WKWebView cannot natively decode Ogg/Opus; fall back to the server's MP3 download stream.
+        const mp3Res = await fetch(`/api/recordings/${encodedId}/audio?download=1`, { credentials: "same-origin" });
+        if (!mp3Res.ok) throw new Error(UNDECODABLE_MESSAGE);
+        try {
+            audio = await decodeAudioBuffer(await mp3Res.arrayBuffer());
+        } catch {
+            throw new Error(UNDECODABLE_MESSAGE);
+        }
+    }
     if (audio.length > MAX_SAMPLES) throw new Error(TOO_LONG_MESSAGE);
     // The mono copy is kept (not the AudioBuffer's own store) because the samples are transferred to the worker.
     if (audio.numberOfChannels === 1) return audio.getChannelData(0).slice();
@@ -159,13 +187,13 @@ export async function transcribeRecordingInBrowser(
     onStage: (s: BrowserAsrStage) => void = () => {},
 ): Promise<{ transcription: string; detectedLanguage: string | null }> {
     onStage({ stage: "decode" });
+    const normalizedLanguage = normalizeBrowserLanguage(language);
     const samples = await decode(recordingId);
-    const text = await run({ samples, model: BROWSER_MODEL, language: language && language !== "auto" ? language : null }, onStage);
+    const text = await run({ samples, model: BROWSER_MODEL, language: normalizedLanguage }, onStage);
     if (!text) throw new Error("No speech was recognized.");
     onStage({ stage: "save" });
-    const detectedLanguage = language && language !== "auto" ? language : null;
     return api(`/api/recordings/${encodeURIComponent(recordingId)}/transcription/from-browser`, {
         method: "POST",
-        json: { text, model: BROWSER_MODEL, detectedLanguage },
+        json: { text, model: BROWSER_MODEL, detectedLanguage: normalizedLanguage },
     });
 }
