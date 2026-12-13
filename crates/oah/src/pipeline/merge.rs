@@ -104,7 +104,9 @@ pub fn merge(chunks: &[ChunkIn]) -> Merged {
     for (index, chunk) in chunks.iter().enumerate() {
         let mut text = chunk.result.text.trim();
         if index > 0 && chunk.start_sample < chunks[index - 1].end_sample {
-            text = trim_duplicate_prefix(chunks[index - 1].result.text.trim(), text);
+            let previous = &chunks[index - 1];
+            let single = matching_timed_boundary(previous, chunk);
+            text = trim_duplicate_prefix(previous.result.text.trim(), text, single);
         }
         if !text.is_empty() {
             pieces.push(text);
@@ -231,10 +233,35 @@ pub fn merge(chunks: &[ChunkIn]) -> Merged {
     }
 }
 
-fn trim_duplicate_prefix<'a>(left: &str, right: &'a str) -> &'a str {
+fn matching_timed_boundary(left: &ChunkIn, right: &ChunkIn) -> bool {
+    let (Some(a), Some(b)) = (chunk_items(left), chunk_items(right)) else {
+        return false;
+    };
+    a.last().zip(b.first()).is_some_and(|(a, b)| {
+        a.start_ms < b.end_ms
+            && b.start_ms < a.end_ms
+            && a.text.split_whitespace().count() == 1
+            && a.text.trim().eq_ignore_ascii_case(b.text.trim())
+            && left
+                .result
+                .text
+                .split_whitespace()
+                .next_back()
+                .is_some_and(|word| word.eq_ignore_ascii_case(a.text.trim()))
+            && right
+                .result
+                .text
+                .split_whitespace()
+                .next()
+                .is_some_and(|word| word.eq_ignore_ascii_case(b.text.trim()))
+    })
+}
+
+fn trim_duplicate_prefix<'a>(left: &str, right: &'a str, single: bool) -> &'a str {
     let left: Vec<_> = left.split_whitespace().collect();
     let right_words: Vec<_> = right.split_whitespace().take(9).collect();
-    let matches = (2..=left.len().min(right_words.len()).min(8))
+    let minimum = if single { 1 } else { 2 };
+    let matches = (minimum..=left.len().min(right_words.len()).min(8))
         .rev()
         .find(|&count| {
             left[left.len() - count..]
@@ -367,9 +394,12 @@ mod tests {
     #[test]
     fn overlap_removes_only_matching_boundary_words() {
         assert_eq!(
-            trim_duplicate_prefix("one two Three!", "two three. four"),
+            trim_duplicate_prefix("one two Three!", "two three. four", false),
             "four"
         );
-        assert_eq!(trim_duplicate_prefix("one two", "two three"), "two three");
+        assert_eq!(
+            trim_duplicate_prefix("one two", "two three", false),
+            "two three"
+        );
     }
 }

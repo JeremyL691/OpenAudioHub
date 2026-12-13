@@ -2,6 +2,8 @@
 //! section of spec/transcription.md). The worker runs in this process; the routes here show
 //! and change the state of a recording's latest pipeline job.
 
+#[cfg(test)]
+mod evaluation;
 mod merge;
 mod plan;
 mod run;

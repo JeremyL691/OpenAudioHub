@@ -11,6 +11,20 @@ machine, so treat them as a reference point rather than a promise.
 
 ## How to measure
 
+To compare the previous slicing policy, short-run merging, and merging with overlap:
+
+```sh
+cargo test -p oah --locked slicing_strategy_comparison -- --nocapture
+```
+
+This test runs the actual planner and transcript merger on synthetic VAD probabilities.
+It reports request counts, billed seconds with a 10-second minimum per request, and initial
+429s if every chunk were sent in one burst to a server that admits 60 requests per minute.
+This is an unscheduled demand model, not a prediction of 429s with the scheduler enabled.
+Each synthetic word is emitted only when a chunk contains it in full; the test counts
+duplicate and missing words in the merged text. It uses no credentials, network or audio
+fixtures and does not measure real transcription accuracy or billing.
+
 `tools/bench/pipeline.sh` builds a speech recording, runs it through the whole pipeline
 against a local provider, and prints one row per length:
 
