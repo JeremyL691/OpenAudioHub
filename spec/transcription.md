@@ -144,13 +144,17 @@ Request, sent as JSON to `{baseUrl}/chat/completions`:
 - The response text is `choices[0].message.content`, trimmed. An empty or missing answer fails the run.
 - `detectedLanguage` is the language hint, or `null`.
 
+## OpenRouter dedicated STT
+
+A model discovered in the dedicated STT catalog uses Bearer-authenticated JSON at `{baseUrl}/audio/transcriptions`, with `model` and base64 `input_audio.data` plus `input_audio.format`. This is separate from audio chat completions.
+
 ## Gemini style
 
-Request: a generate-content call to `{baseUrl}/models/{model}:generateContent` (defaulting to Google's Generative Language API, or custom base URL override), with the instruction text and the audio as base64 `inlineData`. The MIME type is mapped from the audio content type (mp3, mp4, wav, ogg, opus, flac, aac, webm).
+The model capability selects either `{baseUrl}/models/{model}:generateContent` or `{baseUrl}/interactions` on Google's API or the configured proxy. Small audio is sent inline. The MIME type is mapped from the audio content type (mp3, mp4, wav, ogg, opus, flac, aac, webm).
 
-- Audio over 20 MB is automatically compressed to mono Opus in an Ogg container (`audio/ogg`) using `ffmpeg`, starting at `WHISPER_COMPRESS_BITRATE_KBPS` (12 kbps) down to 6 kbps until it fits under 20 MB. If it still exceeds 20 MB after compression, the run fails.
+- Audio that would exceed the 20 MiB inline request budget is streamed to the Gemini Files API, referenced by URI in the transcription request, and deleted afterward. A custom Gemini proxy must also expose the upload and file resource endpoints and return a same-origin upload session.
 - Unsupported audio types are refused.
-- An empty answer fails the run.
+- A well-formed empty transcript represents no speech; an invalid response shape fails the run.
 - `detectedLanguage` is the language hint, or `null`.
 
 ## ElevenLabs style

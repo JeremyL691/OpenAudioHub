@@ -16,6 +16,18 @@ import { t, useI18n } from "@/lib/i18n";
 
 export type ProviderRole = "transcription" | "enhancement";
 
+interface ModelCapability {
+    model: string;
+    protocol: string;
+    source: "preset" | "catalog" | "custom";
+    discovered: boolean;
+    configured: boolean;
+    verified: boolean;
+    temperature: boolean;
+    completionTokens: boolean;
+    reasoning: boolean;
+}
+
 export interface ProviderRow {
     id: string;
     provider: string;
@@ -25,6 +37,7 @@ export interface ProviderRow {
     enhancementModel?: string | null;
     transcriptionModels?: string[];
     enhancementModels?: string[];
+    modelCapabilities?: ModelCapability[];
     isDefaultTranscription: boolean;
     isDefaultEnhancement: boolean;
     createdAt: string;
@@ -298,6 +311,7 @@ interface TestAnswer {
     kind?: string;
     latencyMs?: number;
     error?: string;
+    capability?: ModelCapability;
 }
 
 function resultText(answer: TestAnswer): TestResult {
@@ -764,6 +778,10 @@ function ProviderDialog({ mode, existing, hasDefaultInColumn, onClose, onSaved }
         return !hasDefaultInColumn;
     });
     const [fetched, setFetched] = useState<string[]>([]);
+    const [discovered, setDiscovered] = useState<ModelCapability[]>([]);
+    const [verified, setVerified] = useState<ModelCapability | null>(null);
+    const [protocol, setProtocol] = useState<string | null>(null);
+    const [chatOverrides, setChatOverrides] = useState<Partial<Pick<ModelCapability, "temperature" | "completionTokens" | "reasoning">>>({});
     const [refreshing, setRefreshing] = useState(false);
     const [refreshResult, setRefreshResult] = useState<TestResult | null>(null);
     const [testing, setTesting] = useState(false);
@@ -775,12 +793,21 @@ function ProviderDialog({ mode, existing, hasDefaultInColumn, onClose, onSaved }
     const keyText = apiKey.trim();
 
     const staticModels = mode === "transcription" ? preset?.models : preset?.enhancementModels;
+    const sameRole = (record: ModelCapability) =>
+        (record.protocol !== "chat" && record.protocol !== "gemini_chat") === (mode === "transcription");
+    const savedCapability = existing?.modelCapabilities?.find((record) => record.model === model.trim() && sameRole(record));
+    const capability = verified?.model === model.trim() ? verified
+        : discovered.find((record) => record.model === model.trim()) ?? savedCapability;
+    const capabilityOverride = provider === "Custom" && model.trim()
+        && (protocol || Object.keys(chatOverrides).length > 0)
+        ? { model: model.trim(), protocol: protocol ?? "chat", ...chatOverrides }
+        : undefined;
 
     const refreshModels = async () => {
         setRefreshing(true);
         setRefreshResult(null);
         try {
-            const { models } = await api<{ models: { id: string }[] }>("/api/settings/ai/providers/models", {
+            const { models } = await api<{ models: { id: string; capability?: ModelCapability }[] }>("/api/settings/ai/providers/models", {
                 method: "POST",
                 json: {
                     id: existing?.id,
@@ -792,6 +819,7 @@ function ProviderDialog({ mode, existing, hasDefaultInColumn, onClose, onSaved }
                 },
             });
             setFetched(models.map(({ id }) => id));
+            setDiscovered(models.flatMap(({ capability }) => capability ? [capability] : []));
             setRefreshResult({
                 ok: true,
                 text: models.length
@@ -807,6 +835,8 @@ function ProviderDialog({ mode, existing, hasDefaultInColumn, onClose, onSaved }
 
     const clearRefreshedModels = () => {
         setFetched([]);
+        setDiscovered([]);
+        setVerified(null);
         setRefreshResult(null);
     };
 
@@ -818,6 +848,8 @@ function ProviderDialog({ mode, existing, hasDefaultInColumn, onClose, onSaved }
         setBaseUrl(next?.baseUrl ?? "");
         setModel(defaultForRole);
         setCustomModel(false);
+        setProtocol(null);
+        setChatOverrides({});
         clearRefreshedModels();
         setResult(null);
     };
@@ -831,10 +863,12 @@ function ProviderDialog({ mode, existing, hasDefaultInColumn, onClose, onSaved }
                 baseUrl: baseUrl.trim(),
                 model: model.trim(),
                 kind: mode === "transcription" ? "transcription" : "chat",
+                capabilityOverride,
             };
             if (keyText) body.apiKey = keyText;
             if (existing) body.id = existing.id;
             const answer = await api<TestAnswer>("/api/settings/ai/providers/test", { method: "POST", json: body });
+            setVerified(answer.capability ?? null);
             setResult(resultText(answer));
         } catch (err) {
             setResult({ ok: false, text: errorMessage(err, t("settings.providers.connectionFailed")) });
@@ -877,9 +911,11 @@ function ProviderDialog({ mode, existing, hasDefaultInColumn, onClose, onSaved }
                 enhancementModel: nextEnhModel,
                 transcriptionModels: nextTransList,
                 enhancementModels: nextEnhList,
+                capabilityOverride,
                 isDefaultTranscription: isTrans ? isDefault : (existing?.isDefaultTranscription ?? false),
                 isDefaultEnhancement: !isTrans ? isDefault : (existing?.isDefaultEnhancement ?? false),
             };
+            let savedId = existing?.id;
             if (existing) {
                 await api(`/api/settings/ai/providers/${encodeURIComponent(existing.id)}`, {
                     method: "PUT",
@@ -887,11 +923,23 @@ function ProviderDialog({ mode, existing, hasDefaultInColumn, onClose, onSaved }
                 });
                 toast.success(t("settings.providers.updated"));
             } else {
-                await api("/api/settings/ai/providers", {
+                const created = await api<{ provider: ProviderRow }>("/api/settings/ai/providers", {
                     method: "POST",
                     json: { provider, apiKey: keyText, ...flags },
                 });
+                savedId = created.provider.id;
                 toast.success(t("settings.providers.added"));
+            }
+            if (savedId && discovered.some((record) => record.model === chosenModel)
+                && (!existing || keyText || flags.baseUrl !== (existing.baseUrl ?? initialPreset?.baseUrl ?? ""))) {
+                try {
+                    await api("/api/settings/ai/providers/models", {
+                        method: "POST",
+                        json: { id: savedId, kind: isTrans ? "audio" : "chat", refresh: true },
+                    });
+                } catch (err) {
+                    toast.error(errorMessage(err, t("settings.providers.refreshModelsFailed")));
+                }
             }
             await onSaved();
         } catch (err) {
@@ -922,6 +970,8 @@ function ProviderDialog({ mode, existing, hasDefaultInColumn, onClose, onSaved }
           : undefined;
 
     const pickModel = (value: string) => {
+        setProtocol(null);
+        setChatOverrides({});
         if (value === CUSTOM_MODEL) {
             setCustomModel(true);
             setModel("");
@@ -1029,7 +1079,11 @@ function ProviderDialog({ mode, existing, hasDefaultInColumn, onClose, onSaved }
                                     value={model}
                                     placeholder={preset?.modelPlaceholder ?? defaultPlaceholder}
                                     className="h-9 font-mono text-sm sm:h-9"
-                                    onChange={(e) => setModel(e.target.value)}
+                                    onChange={(e) => {
+                                        setModel(e.target.value);
+                                        setProtocol(null);
+                                        setChatOverrides({});
+                                    }}
                                 />
                             </>
                         )}
@@ -1051,6 +1105,49 @@ function ProviderDialog({ mode, existing, hasDefaultInColumn, onClose, onSaved }
                         </div>
                     </StackedField>
 
+                    {provider === "Custom" && mode === "transcription" && (
+                        <StackedField htmlFor={`${ids}-protocol`} label={t("settings.providers.requestProtocol")}>
+                            <SettingSelect
+                                id={`${ids}-protocol`}
+                                value={protocol ?? savedCapability?.protocol ?? "open_ai_audio"}
+                                onValueChange={(value) => { setProtocol(value); setVerified(null); setResult(null); }}
+                                options={[
+                                    { value: "open_ai_audio", label: t("settings.providers.protocolTranscription") },
+                                    { value: "audio_chat", label: t("settings.providers.protocolAudioChat") },
+                                ]}
+                            />
+                        </StackedField>
+                    )}
+                    {provider === "Custom" && mode === "enhancement" && (
+                        <StackedField label={t("settings.providers.chatParameters")}>
+                            <div className="flex flex-wrap gap-3 text-sm">
+                                {(["temperature", "completionTokens", "reasoning"] as const).map((field) => (
+                                    <label key={field} className="flex items-center gap-1.5">
+                                        <input type="checkbox"
+                                            checked={chatOverrides[field] ?? savedCapability?.[field] ?? (field === "temperature")}
+                                            onChange={(event) => {
+                                                setChatOverrides({ ...chatOverrides, [field]: event.target.checked });
+                                                setVerified(null);
+                                                setResult(null);
+                                            }}
+                                        />
+                                        {field === "completionTokens" ? "max_completion_tokens" : field === "reasoning" ? "reasoning_effort" : "temperature"}
+                                    </label>
+                                ))}
+                            </div>
+                        </StackedField>
+                    )}
+                    {capability && (
+                        <p className="text-sm text-muted-foreground">
+                            {[
+                                t(`settings.providers.source.${capability.source}`),
+                                capability.discovered && t("settings.providers.modelDiscovered"),
+                                (capability.configured || savedCapability?.configured) && t("settings.providers.modelConfigured"),
+                                (verified?.model === model.trim() || (capability.verified && !keyText && !capabilityOverride
+                                    && baseUrl.trim() === (existing?.baseUrl ?? initialPreset?.baseUrl ?? ""))) && t("settings.providers.modelVerified"),
+                            ].filter(Boolean).join(" · ")}
+                        </p>
+                    )}
                     <div className="flex flex-wrap items-center gap-3">
                         <Button
                             variant="secondary"

@@ -355,6 +355,18 @@
         }
     },
     "providers": {
+        "chatParameters": "Chat parameters",
+        "source": {
+            "preset": "Preset",
+            "catalog": "Catalog",
+            "custom": "Custom"
+        },
+        "requestProtocol": "Request protocol",
+        "protocolTranscription": "OpenAI-compatible audio transcription",
+        "protocolAudioChat": "Audio in chat completions",
+        "modelDiscovered": "Discovered",
+        "modelConfigured": "Configured",
+        "modelVerified": "Verified",
         "tabsAria": "AI provider settings",
         "tabProviders": "Providers",
         "loading": "Loading providers",

@@ -2,8 +2,11 @@ use serde_json::Value;
 
 pub(crate) const UNKNOWN_CONTEXT_TOKENS: usize = 8_000;
 
-pub(crate) fn context(provider: &str, model: &str) -> usize {
-    crate::chat::capabilities::context_window(provider, model).unwrap_or(UNKNOWN_CONTEXT_TOKENS)
+pub(crate) fn context(provider: &super::Provider, model: &str) -> usize {
+    provider
+        .capability(model, false)
+        .context_window
+        .unwrap_or(UNKNOWN_CONTEXT_TOKENS)
 }
 
 fn weight(c: char) -> usize {

@@ -74,6 +74,7 @@ Response: `200 OK`
 - Lists only the caller's providers, oldest first (by creation time, then id).
 - `baseUrl`, `defaultModel`, `transcriptionModel`, and `enhancementModel` are `null` when not set.
 - `transcriptionModels` and `enhancementModels` are arrays of stored model id strings (empty array `[]` when none are stored).
+- `modelCapabilities` describes each known model and role: request protocol, source (`preset`, `catalog`, or `custom`), discovered/configured/verified flags, allowed parameters, output features, encodings, and known limits. Provider creation and update accept an optional `capabilityOverride` for Custom providers (model, protocol, and optional parameter and limit overrides).
 
 Side effects: none.
 
@@ -186,7 +187,7 @@ Errors:
 
 ### POST /api/settings/ai/providers/test
 
-Tests a connection with one small upstream call. Nothing is saved.
+Tests the chosen model through its normal adapter and validates the response. Only a successful probe matching the saved connection and capability marks that record verified.
 
 Auth: session.
 
@@ -206,8 +207,8 @@ Behaviour:
 - With `id`, the stored key is used unless `apiKey` is non-empty. Non-empty body values override the stored ones.
 - If no model is found, the answer is `{ "ok": false, "kind": "chat", "error": "No model is set." }`.
 - When `kind` is `"chat"`, a chat probe is performed. When `kind` is `"transcription"` or `"audio"`, a transcription probe is performed if the provider can transcribe. When `kind` is omitted, the kind is `transcription` when the provider cannot enhance, when the model is a transcription model, or when the model is in the Google Gemini audio list. Otherwise it is `chat`.
-- A transcription probe sends one second of silent MP3 (38 frames of 417 bytes). A chat probe sends `Reply with OK.` with a 16-token output limit.
-- Upstream routes: Google Gemini uses its native `generateContent` API at `{base}/models/{model}:generateContent`. ElevenLabs uses `POST {base}/speech-to-text`. Other transcription models use `POST {base}/audio/transcriptions`. Other chat models use `POST {base}/chat/completions`.
+- A transcription probe sends one second of silent audio; a well-formed empty transcript is valid. A chat probe sends `Reply with OK.` with a 256-token output budget.
+- The capability record selects the upstream protocol. An optional Custom `capabilityOverride` can be tested before saving; a probe against an unsaved override does not verify a saved record.
 - The upstream call has a 20-second timeout.
 
 Response: `200 OK` in every case where the request itself was valid. Upstream failures are reported in the body.
@@ -217,7 +218,7 @@ Response: `200 OK` in every case where the request itself was valid. Upstream fa
 ```
 
 ```json
-{ "ok": false, "kind": "chat", "error": "Connection error." }
+{ "ok": false, "kind": "chat", "error": "The provider could not be reached." }
 ```
 
 `error` is one of these texts, with the key removed and at most 300 characters:
@@ -225,9 +226,10 @@ Response: `200 OK` in every case where the request itself was valid. Upstream fa
 | Situation | Text |
 | --- | --- |
 | Timeout | `The provider did not answer in time.` |
-| Network failure | `Connection error.` |
+| Network failure | `The provider could not be reached.` |
 | HTTP 401 or 403 | `The provider rejected the API key.` |
-| Any other HTTP error | `The provider answered with HTTP <code>.` |
+| HTTP 429 | `The provider is rate limiting requests.` |
+| Other HTTP error | `The provider answered with HTTP <code>.` |
 
 Errors:
 
@@ -263,9 +265,9 @@ With `refresh: true`:
 
 - The server asks the configured provider's `/models` endpoint without following redirects. It uses the preset's base URL by default (the OpenAI base for a custom provider without a URL). It authenticates with `x-goog-api-key` for Gemini, `xi-api-key` for ElevenLabs, and Bearer auth for OpenAI-compatible services.
 - Gemini follows page tokens and offers Gemini models that support content generation, excluding specialized output and transcription models from chat. Dedicated Gemini transcription models can be offered for audio. ElevenLabs offers models recognizable as speech-to-text by ID.
-- OpenAI-compatible audio refresh uses transcription model IDs, except for OpenRouter, where the catalog must advertise audio input. Chat refresh excludes transcription and IDs containing `embed`, `rerank` or `tts`. Capability filters are suggestions, not guarantees; manual entry remains available.
+- OpenAI-compatible audio refresh uses transcription model IDs, except for OpenRouter, which merges the dedicated STT catalog with audio-capable chat models and assigns separate protocols. Chat refresh excludes transcription and IDs containing `embed`, `rerank` or `tts`. Capability filters are suggestions, not guarantees; manual entry remains available.
 - The response contains unique IDs sorted by ID. If the provider cannot perform the requested role, it returns no models. The entire refresh has a 10-second timeout.
-- The settings picker merges the result with bundled and saved options without changing the selected model. The fetched catalog is temporary; only a model selected by the user is saved.
+- The settings picker merges the result with bundled and saved options without changing the selected model. Refreshed entries include a capability record; discoveries matching an existing saved connection are persisted without configuring those models.
 
 Without `refresh` (legacy picker behavior):
 

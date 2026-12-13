@@ -2,6 +2,7 @@
 
 mod diarize;
 pub(crate) mod engine;
+mod gemini_files;
 
 pub use engine::transcribe_file;
 
@@ -516,9 +517,13 @@ async fn run_once(
         .materialize(&target.storage_type, &target.storage_path)
         .await
         .map_err(AppError::from)?;
-    let transcript = transcribe_file(state, &provider, source.path(), &options)
-        .await
-        .map_err(RunError::Provider)?;
+    ai::scheduler::record_audio_ms(target.duration);
+    let transcript = ai::scheduler::audio_attempt(
+        false,
+        transcribe_file(state, &provider, source.path(), &options),
+    )
+    .await
+    .map_err(RunError::Provider)?;
     save_transcript(
         state,
         Saved {

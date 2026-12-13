@@ -355,6 +355,18 @@
         }
     },
     "providers": {
+        "chatParameters": "채팅 매개변수",
+        "source": {
+            "preset": "프리셋",
+            "catalog": "카탈로그",
+            "custom": "사용자 지정"
+        },
+        "requestProtocol": "요청 프로토콜",
+        "protocolTranscription": "OpenAI 호환 음성 전사",
+        "protocolAudioChat": "채팅 완성의 오디오 입력",
+        "modelDiscovered": "발견됨",
+        "modelConfigured": "설정됨",
+        "modelVerified": "검증됨",
         "tabsAria": "AI 제공자 설정",
         "tabProviders": "제공자",
         "loading": "제공자 불러오는 중",

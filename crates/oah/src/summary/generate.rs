@@ -315,7 +315,7 @@ async fn summarize(
     duration: i64,
     language: &str,
 ) -> Result<Reply, Failed> {
-    let window = context(&provider.name, &provider.chat_model());
+    let window = context(provider, &provider.chat_model());
     let output = OUTPUT_BUDGET.min((window / 4) as u32);
     let mut input = transcript.to_owned();
     let mut remaining = MAX_PARTS;

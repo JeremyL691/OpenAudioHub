@@ -28,18 +28,33 @@ Most providers offer the OpenAI API: chat completions and audio transcriptions, 
 
 You can turn on **Use for transcription** for only one provider at a time. The same is true for **Use for AI enhancements**.
 
+The model picker distinguishes models found in a live catalog, models configured
+on the provider, and models that passed **Test connection** on the saved connection.
+A probe exercises the selected model's request protocol; it is not a benchmark
+or a guarantee for every input format or optional feature. For a Custom
+transcription provider, choose **Request protocol** to select either the
+OpenAI-compatible transcription endpoint or audio input in chat completions.
+
 AI requests share a per-process budget per upstream origin and credential. The defaults are four simultaneous requests, 60 requests per minute, and 240,000 estimated text tokens per minute. Set `AI_UPSTREAM_CONCURRENCY`, `AI_UPSTREAM_RPM`, or `AI_UPSTREAM_TPM` to match your provider account. Ask AI has priority without indefinitely blocking background jobs. A provider's 429 pauses new requests in the same pool, respecting its `Retry-After` up to one hour. Multiple server processes do not share this budget.
+
+The server logs cumulative `AI upstream process totals` once per minute after the
+first request. The totals include HTTP 429 responses, total and mean queue time,
+and retry amplification (all attempts divided by non-retry attempts). Requests
+per audio hour counts admitted transcription HTTP requests per hour of source
+audio processed; a resumed job contributes its source duration again. These
+metrics and limits are per process, not shared across instances. They include no
+credentials, request contents, or audio.
 
 ## Presets
 
 | Provider | Base address | Default transcription model | Transcription | Summaries |
 |---|---|---|---|---|
 | OpenAI | `https://api.openai.com/v1` | `whisper-1` (server fallback); `gpt-transcribe` (new settings preset) | Yes | Yes |
-| Google Gemini | `https://generativelanguage.googleapis.com/v1beta` | `gemini-2.0-flash` | Yes. Audio that would exceed the inline request budget is compressed with Opus. Base URL override supported. | Yes |
+| Google Gemini | `https://generativelanguage.googleapis.com/v1beta` | `gemini-2.0-flash` | Yes. Audio over the inline budget uses the Files API and is deleted after use. A proxy must support file upload and resource routes on the same origin. | Yes |
 | ElevenLabs | `https://api.elevenlabs.io/v1` | `scribe_v2` | Yes. Audio up to 128 MB. Speaker labels are supported. | No |
 | Groq | `https://api.groq.com/openai/v1` | `whisper-large-v3-turbo` | Yes | Yes |
 | Together AI | `https://api.together.xyz/v1` | `openai/whisper-large-v3` | Yes | Yes |
-| OpenRouter | `https://openrouter.ai/api/v1` | `google/gemini-2.5-flash-lite` | Yes. Recognized dedicated speech-to-text models use the STT endpoint; other audio models use chat. | Yes |
+| OpenRouter | `https://openrouter.ai/api/v1` | `google/gemini-2.5-flash-lite` | Yes. Models discovered in its dedicated STT catalog use the STT endpoint; models discovered only in its audio-capable chat catalog use chat. | Yes |
 | SiliconFlow (China) | `https://api.siliconflow.cn/v1` | `FunAudioLLM/SenseVoiceSmall` | Yes | Yes |
 | OpenCode Go | `https://opencode.ai/inference/go/v1` | none | No | Yes |
 | LM Studio | `http://localhost:1234/v1` | none | Yes | Yes |

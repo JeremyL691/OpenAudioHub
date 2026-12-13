@@ -355,6 +355,18 @@
         }
     },
     "providers": {
+        "chatParameters": "チャットパラメーター",
+        "source": {
+            "preset": "プリセット",
+            "catalog": "カタログ",
+            "custom": "カスタム"
+        },
+        "requestProtocol": "リクエストプロトコル",
+        "protocolTranscription": "OpenAI 互換の音声文字起こし",
+        "protocolAudioChat": "チャット補完への音声入力",
+        "modelDiscovered": "検出済み",
+        "modelConfigured": "設定済み",
+        "modelVerified": "検証済み",
         "tabsAria": "AI プロバイダー設定",
         "tabProviders": "プロバイダー",
         "loading": "プロバイダーを読み込み中",

@@ -249,7 +249,7 @@ async fn run(
         revision: &job.revision.hash,
         lease_owner: &lease_owner,
     };
-    let context = context(&job.provider.name, &model);
+    let context = context(&job.provider, &model);
     let mut session = Session {
         state,
         job,

@@ -14,6 +14,7 @@ interface ProviderRow {
     provider: string;
     baseUrl: string | null;
     defaultModel: string | null;
+    modelCapabilities?: { model: string; protocol: string; source: string; configured: boolean; verified: boolean }[];
     isDefaultTranscription: boolean;
     isDefaultEnhancement: boolean;
 }
@@ -322,6 +323,24 @@ test.describe("provider settings", () => {
 });
 
 test.describe("provider test endpoint", () => {
+    test("a Custom audio-chat override is saved and verified by its probe", async () => {
+        const api = await user("ai-test-capability");
+        const model = "custom-audio";
+        const expected = { model, protocol: "audio_chat", source: "custom", configured: true };
+        const provider = await addProvider(api, {
+            transcriptionModel: model,
+            capabilityOverride: { model, protocol: "audio_chat" },
+        });
+        expect(provider.modelCapabilities).toContainEqual(expect.objectContaining({ ...expected, verified: false }));
+        const probe = await api.post("/api/settings/ai/providers/test", {
+            data: { id: provider.id, kind: "transcription", model },
+        });
+        expect(probe.status()).toBe(200);
+        expect(await probe.json()).toMatchObject({ ok: true });
+        const saved = (await listProviders(api)).find(({ id }) => id === provider.id);
+        expect(saved?.modelCapabilities).toContainEqual(expect.objectContaining({ ...expected, verified: true }));
+    });
+
     test("a request with neither key nor id is refused", async () => {
         const api = await user("ai-test-none");
         const res = await api.post("/api/settings/ai/providers/test", {
@@ -403,7 +422,13 @@ test.describe("provider model list", () => {
                 data: { id: p.id, refresh: true, kind },
             });
             expect(res.status()).toBe(200);
-            expect(await res.json()).toEqual({ models: [{ id: expected, name: expected }] });
+            const { models } = await res.json();
+            expect(models).toHaveLength(1);
+            expect(models[0]).toMatchObject({
+                id: expected,
+                name: expected,
+                capability: { model: expected, source: "catalog", discovered: true, verified: false },
+            });
         }
         const blocked = await other.post("/api/settings/ai/providers/models", {
             data: { id: p.id, refresh: true },

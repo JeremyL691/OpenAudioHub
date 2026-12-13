@@ -10,6 +10,7 @@ use crate::AppState;
 use crate::error::{ApiResult, AppError};
 
 pub(crate) mod budget;
+pub mod capability;
 pub(crate) mod scheduler;
 
 pub const OPENAI_BASE: &str = "https://api.openai.com/v1";
@@ -268,9 +269,18 @@ pub struct Provider {
     pub enhancement_model: Option<String>,
     pub transcription_models: Vec<String>,
     pub enhancement_models: Vec<String>,
+    pub capabilities: Vec<capability::Capability>,
 }
 
 impl Provider {
+    pub fn capability(&self, model: &str, audio: bool) -> capability::Capability {
+        self.capabilities
+            .iter()
+            .find(|record| record.model == model && record.protocol.is_audio() == audio)
+            .cloned()
+            .unwrap_or_else(|| capability::Capability::preset(&self.name, model, audio))
+    }
+
     pub fn preset(&self) -> Option<&'static Preset> {
         preset_named(&self.name)
     }
@@ -283,7 +293,11 @@ impl Provider {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            && !is_transcription_model(m)
+            && (self
+                .capabilities
+                .iter()
+                .any(|record| record.model == m && !record.protocol.is_audio())
+                || !is_transcription_model(m))
         {
             return m.to_owned();
         }
@@ -340,6 +354,8 @@ impl Provider {
             enhancement_model,
             transcription_models,
             enhancement_models,
+            capabilities: serde_json::from_str(&row.model_capabilities)
+                .map_err(AppError::internal)?,
         })
     }
 }
@@ -368,6 +384,7 @@ struct CredRow {
     enhancement_model: Option<String>,
     transcription_models: Option<String>,
     enhancement_models: Option<String>,
+    model_capabilities: String,
 }
 
 fn no_transcription_provider() -> AppError {
@@ -387,7 +404,7 @@ pub async fn transcription_provider(
     let row: Option<CredRow> = match provider_id {
         Some(id) => {
             sqlx::query_as(
-                "SELECT id, provider, api_key, base_url, default_model, transcription_model, enhancement_model, transcription_models, enhancement_models FROM api_credentials WHERE id = ? AND user_id = ?",
+                "SELECT id, provider, api_key, base_url, default_model, transcription_model, enhancement_model, transcription_models, enhancement_models, model_capabilities FROM api_credentials WHERE id = ? AND user_id = ?",
             )
             .bind(id)
             .bind(user_id)
@@ -396,7 +413,7 @@ pub async fn transcription_provider(
         }
         None => {
             sqlx::query_as(
-                "SELECT id, provider, api_key, base_url, default_model, transcription_model, enhancement_model, transcription_models, enhancement_models FROM api_credentials WHERE user_id = ? AND is_default_transcription = 1 LIMIT 1",
+                "SELECT id, provider, api_key, base_url, default_model, transcription_model, enhancement_model, transcription_models, enhancement_models, model_capabilities FROM api_credentials WHERE user_id = ? AND is_default_transcription = 1 LIMIT 1",
             )
             .bind(user_id)
             .fetch_optional(&state.db)
@@ -413,7 +430,7 @@ pub async fn transcription_provider(
 /// enhance, else the oldest provider that can. `None` when there is none.
 pub async fn enhancement_provider(state: &AppState, user_id: &str) -> ApiResult<Option<Provider>> {
     let rows: Vec<CredRow> = sqlx::query_as(
-        "SELECT id, provider, api_key, base_url, default_model, transcription_model, enhancement_model, transcription_models, enhancement_models FROM api_credentials WHERE user_id = ? ORDER BY is_default_enhancement DESC, created_at, id",
+        "SELECT id, provider, api_key, base_url, default_model, transcription_model, enhancement_model, transcription_models, enhancement_models, model_capabilities FROM api_credentials WHERE user_id = ? ORDER BY is_default_enhancement DESC, created_at, id",
     )
     .bind(user_id)
     .fetch_all(&state.db)
@@ -455,7 +472,7 @@ pub async fn provider_by_id(
     provider_id: &str,
 ) -> ApiResult<Option<Provider>> {
     let row: Option<CredRow> = sqlx::query_as(
-        "SELECT id, provider, api_key, base_url, default_model, transcription_model, enhancement_model, transcription_models, enhancement_models FROM api_credentials WHERE id = ? AND user_id = ?",
+        "SELECT id, provider, api_key, base_url, default_model, transcription_model, enhancement_model, transcription_models, enhancement_models, model_capabilities FROM api_credentials WHERE id = ? AND user_id = ?",
     )
     .bind(provider_id)
     .bind(user_id)
@@ -538,20 +555,28 @@ fn chat_parameters(model: &str, effort: Option<&str>) -> ChatParameters {
 }
 
 pub(crate) fn chat_body(
-    model: &str,
+    capability: &capability::Capability,
     messages: &Value,
     temperature: f64,
     budget: u32,
     effort: Option<&str>,
     stream: bool,
 ) -> Value {
-    let parameters = chat_parameters(model, effort);
-    let mut body = json!({"model": model, "messages": messages});
-    body[parameters.completion_tokens] = budget.into();
-    if parameters.supports_temperature {
+    let mut body = json!({"model": capability.model, "messages": messages});
+    let token_field = if capability.completion_tokens {
+        "max_completion_tokens"
+    } else {
+        "max_tokens"
+    };
+    body[token_field] = budget.into();
+    if capability.temperature
+        && (!capability.temperature_without_reasoning || matches!(effort, None | Some("none")))
+    {
         body["temperature"] = temperature.into();
     }
-    if let Some(effort) = effort {
+    if let Some(effort) = effort
+        && (capability.reasoning || capability.source != capability::Source::Custom)
+    {
         body["reasoning_effort"] = effort.into();
     }
     if stream {
@@ -568,11 +593,21 @@ pub async fn chat(
     options: &ChatOptions,
 ) -> Result<String, AiError> {
     let model = provider.chat_model();
-    if provider.name == "Google Gemini" {
+    let capability = provider.capability(&model, false);
+    if capability.protocol == capability::Protocol::GeminiChat {
         return gemini_chat(provider, &model, messages, options).await;
     }
+    chat_compatible(provider, &capability, messages, options).await
+}
+
+pub(crate) async fn chat_compatible(
+    provider: &Provider,
+    capability: &capability::Capability,
+    messages: Value,
+    options: &ChatOptions,
+) -> Result<String, AiError> {
     let body = chat_body(
-        &model,
+        capability,
         &messages,
         options.temperature,
         options.budget,
@@ -582,10 +617,10 @@ pub async fn chat(
     let first = chat_once(provider, &body, options.timeout).await?;
     if first.text.is_empty()
         && first.finish_reason.as_deref() == Some("length")
-        && chat_parameters(&model, None).supports_reasoning
+        && capability.reasoning
     {
         let body = chat_body(
-            &model,
+            capability,
             &messages,
             options.temperature,
             options.budget,
@@ -608,7 +643,7 @@ pub async fn chat(
     Ok(first.text)
 }
 
-async fn gemini_chat(
+pub(crate) async fn gemini_chat(
     provider: &Provider,
     model: &str,
     messages: Value,
@@ -768,6 +803,15 @@ async fn chat_once(provider: &Provider, body: &Value, timeout: Duration) -> Resu
     }
     let value: Value = res.json().await.map_err(upstream_error)?;
     let choice = &value["choices"][0];
+    if !(choice["message"]["content"].is_string()
+        || choice["finish_reason"] == "length" && choice["message"].is_object())
+    {
+        return Err(AiError {
+            code: "AI_MALFORMED_RESPONSE",
+            message: "The provider response did not contain chat text.".to_owned(),
+            retryable: false,
+        });
+    }
     Ok(Reply {
         text: choice["message"]["content"]
             .as_str()
@@ -824,14 +868,16 @@ mod tests {
     #[test]
     fn chat_parameters_follow_model_and_effort() {
         let messages = json!([]);
-        let older = chat_body("openai/gpt-5-mini", &messages, 0.5, 100, None, false);
+        let older_cap = capability::Capability::preset("OpenRouter", "openai/gpt-5-mini", false);
+        let newer_cap = capability::Capability::preset("OpenAI", "gpt-5.2", false);
+        let older = chat_body(&older_cap, &messages, 0.5, 100, None, false);
         assert_eq!(older["max_completion_tokens"], 100);
         assert!(older.get("temperature").is_none());
-        let thinking = chat_body("gpt-5.2", &messages, 0.5, 100, Some("high"), true);
+        let thinking = chat_body(&newer_cap, &messages, 0.5, 100, Some("high"), true);
         assert!(thinking.get("temperature").is_none());
         assert_eq!(thinking["reasoning_effort"], "high");
         assert_eq!(thinking["stream"], true);
-        let sampling = chat_body("gpt-5.2", &messages, 0.5, 100, Some("none"), false);
+        let sampling = chat_body(&newer_cap, &messages, 0.5, 100, Some("none"), false);
         assert_eq!(sampling["temperature"], 0.5);
     }
 

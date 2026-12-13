@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use sqlx::{Sqlite, Transaction};
 
 use crate::AppState;
+use crate::ai::capability::{Capability, Protocol, Source};
 use crate::ai::{
     PRESETS, Preset, base_url, can_enhance, can_transcribe, client, is_transcription_model,
 };
@@ -40,6 +41,7 @@ struct Row {
     enhancement_model: Option<String>,
     transcription_models: String,
     enhancement_models: String,
+    model_capabilities: String,
     is_default_transcription: bool,
     is_default_enhancement: bool,
     created_at: i64,
@@ -60,6 +62,7 @@ struct ProviderBody {
     transcription_models: Option<Vec<String>>,
     #[serde(default)]
     enhancement_models: Option<Vec<String>>,
+    capability_override: Option<CapabilityOverride>,
     #[serde(default)]
     is_default_transcription: bool,
     #[serde(default)]
@@ -76,6 +79,90 @@ struct TestBody {
     id: Option<String>,
     #[serde(default)]
     kind: Option<String>,
+    capability_override: Option<CapabilityOverride>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CapabilityOverride {
+    model: String,
+    protocol: Protocol,
+    temperature: Option<bool>,
+    completion_tokens: Option<bool>,
+    reasoning: Option<bool>,
+    language: Option<bool>,
+    response_format: Option<bool>,
+    timestamps: Option<bool>,
+    context_window: Option<usize>,
+    max_bytes: Option<u64>,
+    max_duration_seconds: Option<u64>,
+}
+
+fn read_capabilities(row: &Row) -> ApiResult<Vec<Capability>> {
+    serde_json::from_str(&row.model_capabilities).map_err(AppError::internal)
+}
+
+fn merge_capability(records: &mut Vec<Capability>, record: Capability) {
+    if let Some(current) = records
+        .iter_mut()
+        .find(|c| c.model == record.model && c.protocol.is_audio() == record.protocol.is_audio())
+    {
+        *current = record;
+    } else {
+        records.push(record);
+    }
+}
+
+fn apply_override(
+    provider: &str,
+    records: &mut Vec<Capability>,
+    spec: Option<CapabilityOverride>,
+) -> ApiResult<()> {
+    let Some(spec) = spec else {
+        return Ok(());
+    };
+    let model = spec.model.trim();
+    if provider != "Custom"
+        || model.is_empty()
+        || model.len() > 255
+        || !matches!(
+            spec.protocol,
+            Protocol::Chat | Protocol::OpenAiAudio | Protocol::AudioChat | Protocol::OpenAiDiarized
+        )
+        || spec
+            .context_window
+            .is_some_and(|n| !(1024..=10_000_000).contains(&n))
+        || spec.max_bytes == Some(0)
+        || spec.max_duration_seconds == Some(0)
+    {
+        return Err(refuse("capabilityOverride"));
+    }
+    let previous = records
+        .iter()
+        .find(|c| c.model == model && c.protocol.is_audio() == spec.protocol.is_audio());
+    let mut record = previous
+        .filter(|c| c.protocol == spec.protocol && c.source == Source::Custom)
+        .cloned()
+        .unwrap_or_else(|| Capability::for_protocol(provider, model, spec.protocol));
+    record.source = Source::Custom;
+    record.temperature = spec.temperature.unwrap_or(record.temperature);
+    record.completion_tokens = spec.completion_tokens.unwrap_or(record.completion_tokens);
+    record.reasoning = spec.reasoning.unwrap_or(record.reasoning);
+    record.language = spec.language.unwrap_or(record.language);
+    record.response_format = spec.response_format.unwrap_or(record.response_format);
+    record.timestamps = spec.timestamps.unwrap_or(record.timestamps);
+    record.context_window = spec.context_window.or(record.context_window);
+    record.max_bytes = spec.max_bytes.or(record.max_bytes);
+    record.max_duration_seconds = spec.max_duration_seconds.or(record.max_duration_seconds);
+    if let Some(current) = previous {
+        record.discovered = current.discovered;
+        record.verified = current.verified;
+        if *current != record {
+            record.verified = false;
+        }
+    }
+    merge_capability(records, record);
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -132,6 +219,8 @@ struct ListedModel {
     name: Option<String>,
     #[serde(default)]
     architecture: Option<Architecture>,
+    #[serde(default)]
+    output_modalities: Vec<Value>,
 }
 
 #[derive(Deserialize)]
@@ -172,7 +261,7 @@ async fn saved_chat_models(
 ) -> ApiResult<Json<Value>> {
     let row: Option<Row> = sqlx::query_as(
         "SELECT id, provider, api_key, base_url, default_model, \
-         transcription_model, enhancement_model, transcription_models, enhancement_models, \
+         transcription_model, enhancement_model, transcription_models, enhancement_models, model_capabilities, \
          is_default_transcription, is_default_enhancement, created_at FROM api_credentials WHERE id = ? AND user_id = ?",
     )
     .bind(&id)
@@ -250,7 +339,7 @@ async fn saved_chat_models(
 async fn list(State(state): State<AppState>, user: CurrentUser) -> ApiResult<Json<Value>> {
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT id, provider, api_key, base_url, default_model, \
-         transcription_model, enhancement_model, transcription_models, enhancement_models, \
+         transcription_model, enhancement_model, transcription_models, enhancement_models, model_capabilities, \
          is_default_transcription, is_default_enhancement, created_at FROM api_credentials WHERE user_id = ? ORDER BY created_at, id",
     )
     .bind(&user.id)
@@ -277,6 +366,8 @@ async fn create(
         return Err(refuse("isDefaultTranscription"));
     }
     let now = now_ms();
+    let mut capabilities = Vec::new();
+    apply_override(&provider, &mut capabilities, body.capability_override)?;
     let normalized = normalize_models(
         &provider,
         body.default_model,
@@ -297,6 +388,7 @@ async fn create(
             .unwrap_or_else(|_| "[]".to_owned()),
         enhancement_models: serde_json::to_string(&normalized.enhancement_models)
             .unwrap_or_else(|_| "[]".to_owned()),
+        model_capabilities: serde_json::to_string(&capabilities).map_err(AppError::internal)?,
         is_default_transcription: body.is_default_transcription,
         is_default_enhancement: body.is_default_enhancement,
         created_at: now,
@@ -311,9 +403,9 @@ async fn create(
     }
     sqlx::query(
         "INSERT INTO api_credentials (id, user_id, provider, api_key, base_url, default_model,
-         transcription_model, enhancement_model, transcription_models, enhancement_models,
+         transcription_model, enhancement_model, transcription_models, enhancement_models, model_capabilities,
          is_default_transcription, is_default_enhancement, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&row.id)
     .bind(&user.id)
@@ -325,6 +417,7 @@ async fn create(
     .bind(&row.enhancement_model)
     .bind(&row.transcription_models)
     .bind(&row.enhancement_models)
+    .bind(&row.model_capabilities)
     .bind(row.is_default_transcription)
     .bind(row.is_default_enhancement)
     .bind(now)
@@ -353,7 +446,18 @@ async fn update(
         return Err(refuse("isDefaultTranscription"));
     }
     // A missing or empty key keeps the stored one.
-    let api_key = match non_empty(body.api_key) {
+    let next_base = non_empty(body.base_url);
+    let next_key = non_empty(body.api_key);
+    let mut capabilities = read_capabilities(&row)?;
+    if next_key.is_some() || next_base != row.base_url {
+        capabilities.retain(|capability| capability.source == Source::Custom);
+        for capability in &mut capabilities {
+            capability.discovered = false;
+            capability.verified = false;
+        }
+    }
+    apply_override(&row.provider, &mut capabilities, body.capability_override)?;
+    let api_key = match next_key {
         Some(key) => state.config.field_key.encrypt(&key),
         None => row.api_key,
     };
@@ -377,17 +481,18 @@ async fn update(
     }
     sqlx::query(
         "UPDATE api_credentials SET api_key = ?, base_url = ?, default_model = ?,
-         transcription_model = ?, enhancement_model = ?, transcription_models = ?, enhancement_models = ?,
+         transcription_model = ?, enhancement_model = ?, transcription_models = ?, enhancement_models = ?, model_capabilities = ?,
          is_default_transcription = ?, is_default_enhancement = ?, updated_at = ?
          WHERE id = ? AND user_id = ?",
     )
     .bind(api_key)
-    .bind(non_empty(body.base_url))
+    .bind(next_base)
     .bind(normalized.default_model)
     .bind(normalized.transcription_model)
     .bind(normalized.enhancement_model)
     .bind(transcription_models)
     .bind(enhancement_models)
+    .bind(serde_json::to_string(&capabilities).map_err(AppError::internal)?)
     .bind(body.is_default_transcription)
     .bind(body.is_default_enhancement)
     .bind(now_ms())
@@ -538,8 +643,10 @@ async fn probe(
             .map_err(AppError::internal)?,
         (None, None) => return Err(missing("apiKey")),
     };
-    let provider = non_empty(body.provider)
-        .or_else(|| stored.as_ref().map(|row| row.provider.clone()))
+    let provider = stored
+        .as_ref()
+        .map(|row| row.provider.clone())
+        .or_else(|| non_empty(body.provider))
         .ok_or_else(|| missing("provider"))?;
     let preset = preset_for_use(&provider)?;
     let base = base_url(
@@ -589,7 +696,7 @@ async fn probe(
     };
 
     let transcription = match body.kind.as_deref() {
-        Some("chat") => !can_enhance(&provider) || is_transcription_model(&model),
+        Some("chat") => !can_enhance(&provider),
         Some("transcription" | "audio") => can_transcribe(&provider),
         _ => {
             !can_enhance(&provider)
@@ -602,28 +709,164 @@ async fn probe(
     } else {
         "chat"
     };
+    let mut records = stored
+        .as_ref()
+        .map(read_capabilities)
+        .transpose()?
+        .unwrap_or_default();
+    if let Some(row) = stored.as_ref()
+        && !matches_saved_connection(&state, row, &base, &key)?
+    {
+        records.retain(|record| record.source == Source::Custom);
+    }
+    apply_override(&provider, &mut records, body.capability_override)?;
+    let mut capability = records
+        .into_iter()
+        .find(|record| record.model == model && record.protocol.is_audio() == transcription)
+        .unwrap_or_else(|| Capability::preset(&provider, &model, transcription));
     let started = Instant::now();
-    let outcome = if provider == "Google Gemini" && transcription {
-        gemini_audio_probe(&base, &key, &model).await
-    } else if provider == "Google Gemini" {
-        gemini_chat_probe(&base, &key, &model).await
-    } else if transcription {
-        if provider == "ElevenLabs" {
-            eleven_probe(&base, &key, &model).await
+    let connection = crate::ai::Provider {
+        id: stored
+            .as_ref()
+            .map(|row| row.id.clone())
+            .unwrap_or_default(),
+        name: provider.clone(),
+        base_url: if provider == "Google Gemini" {
+            crate::ai::gemini_base(&base).unwrap_or_else(|| base.clone())
         } else {
-            transcribe_probe(&provider, &base, &key, &model).await
-        }
-    } else {
-        chat_probe(&provider, &base, &key, &model).await
+            base.clone()
+        },
+        api_key: key.clone(),
+        model: None,
+        transcription_model: None,
+        enhancement_model: Some(model.clone()),
+        transcription_models: Vec::new(),
+        enhancement_models: Vec::new(),
+        capabilities: vec![capability.clone()],
     };
-    Ok(Json(match outcome {
-        Ok(()) => {
-            json!({ "ok": true, "kind": kind, "latencyMs": started.elapsed().as_millis() as u64 })
+    let outcome = tokio::time::timeout(PROBE_TIMEOUT, async {
+        if transcription {
+            crate::transcribe::engine::probe(
+                &state,
+                &connection,
+                &model,
+                &silent_mp3(),
+                PROBE_TIMEOUT,
+            )
+            .await
+        } else {
+            let options = crate::ai::ChatOptions {
+                temperature: 0.0,
+                budget: 256,
+                timeout: PROBE_TIMEOUT,
+            };
+            let messages = json!([{ "role": "user", "content": "Reply with OK." }]);
+            if capability.protocol == Protocol::GeminiChat {
+                crate::ai::gemini_chat(&connection, &model, messages, &options)
+                    .await
+                    .map(|_| ())
+            } else {
+                crate::ai::chat_compatible(&connection, &capability, messages, &options)
+                    .await
+                    .map(|_| ())
+            }
         }
-        Err(failure) => {
-            json!({ "ok": false, "kind": kind, "error": mask_key(&probe_error(failure), &key) })
+    })
+    .await;
+    Ok(Json(match outcome {
+        Ok(Ok(())) => {
+            capability.verified = true;
+            if let Some(row) = stored.as_ref()
+                && matches_saved_connection(&state, row, &base, &key)?
+            {
+                let saved = read_capabilities(row)?
+                    .into_iter()
+                    .find(|record| {
+                        record.model == model && record.protocol.is_audio() == transcription
+                    })
+                    .unwrap_or_else(|| Capability::preset(&provider, &model, transcription));
+                let mut verified = saved;
+                verified.verified = true;
+                if verified == capability {
+                    save_discoveries(&state, &user.id, row, vec![capability.clone()]).await?;
+                }
+            }
+            json!({ "ok": true, "kind": kind, "capability": capability, "latencyMs": started.elapsed().as_millis() as u64 })
+        }
+        failure => {
+            let message = match failure {
+                Ok(Err(error)) => error.message,
+                _ => probe_error(Upstream::Timeout),
+            };
+            json!({ "ok": false, "kind": kind, "error": mask_key(&message, &key) })
         }
     }))
+}
+
+fn matches_saved_connection(state: &AppState, row: &Row, base: &str, key: &str) -> ApiResult<bool> {
+    let saved = base_url(row.base_url.clone(), crate::ai::preset_named(&row.provider));
+    let saved = if row.provider == "Google Gemini" {
+        crate::ai::gemini_base(&saved).unwrap_or(saved)
+    } else {
+        saved
+    };
+    let effective = if row.provider == "Google Gemini" {
+        crate::ai::gemini_base(base).unwrap_or_else(|| base.to_owned())
+    } else {
+        base.to_owned()
+    };
+    Ok(saved == effective
+        && state
+            .config
+            .field_key
+            .decrypt(&row.api_key)
+            .map_err(AppError::internal)?
+            == key)
+}
+
+async fn save_discoveries(
+    state: &AppState,
+    user: &str,
+    row: &Row,
+    incoming: Vec<Capability>,
+) -> ApiResult<()> {
+    let mut tx = crate::db::begin_write(&state.db).await?;
+    let Some(current) = find(&mut *tx, user, &row.id).await? else {
+        return Ok(());
+    };
+    if current.api_key != row.api_key || current.base_url != row.base_url {
+        return Ok(());
+    }
+    let mut records = read_capabilities(&current)?;
+    for mut record in incoming {
+        if let Some(previous) = records.iter().find(|c| {
+            c.model == record.model && c.protocol.is_audio() == record.protocol.is_audio()
+        }) {
+            if record.verified {
+                let mut candidate = previous.clone();
+                candidate.verified = true;
+                if candidate != record {
+                    continue;
+                }
+            } else if previous.source == Source::Custom {
+                record = previous.clone();
+                record.discovered = true;
+            } else {
+                let mut candidate = previous.clone();
+                candidate.verified = false;
+                record.verified = previous.verified && candidate == record;
+            }
+        }
+        merge_capability(&mut records, record);
+    }
+    sqlx::query("UPDATE api_credentials SET model_capabilities = ? WHERE id = ? AND user_id = ?")
+        .bind(serde_json::to_string(&records).map_err(AppError::internal)?)
+        .bind(&row.id)
+        .bind(user)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Lists models for the picker. Nothing is saved.
@@ -718,7 +961,7 @@ async fn refresh_models(
     let base = base_url(
         match body.base_url {
             Some(base) => non_empty(Some(base)),
-            None => stored.and_then(|row| row.base_url),
+            None => stored.as_ref().and_then(|row| row.base_url.clone()),
         },
         crate::ai::preset_named(&provider),
     );
@@ -741,13 +984,37 @@ async fn refresh_models(
         base
     };
 
-    let catalog = tokio::time::timeout(LIST_TIMEOUT, live_catalog(&provider, &base, &key, chat))
-        .await
-        .map_err(|_| listing_error(Upstream::Timeout))??;
+    let mut stt = BTreeMap::new();
+    let catalog = tokio::time::timeout(
+        LIST_TIMEOUT,
+        live_catalog(&provider, &base, &key, chat, &mut stt),
+    )
+    .await
+    .map_err(|_| listing_error(Upstream::Timeout))??;
+    let mut discoveries = Vec::new();
     let models: Vec<_> = catalog
         .into_iter()
-        .map(|(id, name)| json!({ "id": id, "name": name }))
+        .map(|(id, name)| {
+            let mut capability = if let Some(timestamps) = stt.get(&id) {
+                let mut value = Capability::for_protocol(&provider, &id, Protocol::OpenRouterStt);
+                value.timestamps = *timestamps;
+                value
+            } else if provider == "OpenRouter" && !chat {
+                Capability::for_protocol(&provider, &id, Protocol::AudioChat)
+            } else {
+                Capability::preset(&provider, &id, !chat)
+            };
+            capability.source = Source::Catalog;
+            capability.discovered = true;
+            discoveries.push(capability.clone());
+            json!({ "id": id, "name": name, "capability": capability })
+        })
         .collect();
+    if let Some(row) = stored.as_ref()
+        && matches_saved_connection(state, row, &base, &key)?
+    {
+        save_discoveries(state, &user.id, row, discoveries).await?;
+    }
     Ok(Json(json!({ "models": models })))
 }
 
@@ -756,6 +1023,7 @@ async fn live_catalog(
     base: &str,
     key: &str,
     chat: bool,
+    stt: &mut BTreeMap<String, bool>,
 ) -> ApiResult<BTreeMap<String, String>> {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     let client = CLIENT.get_or_init(|| {
@@ -848,9 +1116,15 @@ async fn live_catalog(
                 catalog_reply(request).await
             {
                 for model in data {
-                    if !crate::transcribe::engine::uses_audio_chat(provider, &model.id) {
-                        add(model.id, model.name);
-                    }
+                    let timestamps = model.output_modalities.iter().any(|entry| {
+                        entry["supported_parameters"]["response_format"]["values"]
+                            .as_array()
+                            .is_some_and(|values| {
+                                values.iter().any(|value| value == "verbose_json")
+                            })
+                    });
+                    stt.insert(model.id.clone(), timestamps);
+                    add(model.id, model.name);
                 }
             }
         }
@@ -890,7 +1164,6 @@ enum Upstream {
     Timeout,
     Unreachable,
     Refused(u16),
-    Malformed,
 }
 
 async fn call(
@@ -914,63 +1187,6 @@ async fn call(
         Ok(res)
     } else {
         Err(Upstream::Refused(res.status().as_u16()))
-    }
-}
-
-async fn chat_probe(provider: &str, base: &str, key: &str, model: &str) -> Result<(), Upstream> {
-    let messages = json!([{ "role": "user", "content": "Reply with OK." }]);
-    let body = crate::ai::chat_body(model, &messages, 0.0, 256, None, false);
-    let req = client()
-        .post(format!("{base}/chat/completions"))
-        .bearer_auth(key)
-        .json(&body);
-    let req = crate::ai::with_provider_headers(req, provider, base);
-    let reply: Value = call(req, PROBE_TIMEOUT)
-        .await?
-        .json()
-        .await
-        .map_err(|_| Upstream::Malformed)?;
-    reply["choices"][0]["message"]["content"]
-        .as_str()
-        .map(|_| ())
-        .ok_or(Upstream::Malformed)
-}
-
-async fn gemini_key_probe(key: &str) -> Result<(), Upstream> {
-    let req = client()
-        .get("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1")
-        .header("x-goog-api-key", key);
-    call(req, PROBE_TIMEOUT).await.map(|_| ())
-}
-
-async fn gemini_chat_probe(base: &str, key: &str, model: &str) -> Result<(), Upstream> {
-    let url = crate::ai::gemini_endpoint(base, model, "generateContent");
-    let req = client()
-        .post(url)
-        .header("x-goog-api-key", key)
-        .json(&json!({"contents":[{"parts":[{"text":"Reply with OK."}]}],"generationConfig":{"maxOutputTokens":16,"temperature":0}}));
-    match call(req, PROBE_TIMEOUT).await {
-        Ok(_) => Ok(()),
-        Err(Upstream::Refused(400 | 404 | 503)) => gemini_key_probe(key).await,
-        Err(e) => Err(e),
-    }
-}
-
-async fn gemini_audio_probe(base: &str, key: &str, model: &str) -> Result<(), Upstream> {
-    if model.contains("transcribe") {
-        return gemini_key_probe(key).await;
-    }
-    let audio = silent_mp3();
-    let encoded = base64(&audio);
-    let url = crate::ai::gemini_endpoint(base, model, "generateContent");
-    let req = client()
-        .post(url)
-        .header("x-goog-api-key", key)
-        .json(&json!({"contents":[{"parts":[{"text":"Transcribe this audio."},{"inlineData":{"mimeType":"audio/mp3","data":encoded}}]}],"generationConfig":{"maxOutputTokens":16,"temperature":0}}));
-    match call(req, PROBE_TIMEOUT).await {
-        Ok(_) => Ok(()),
-        Err(Upstream::Refused(400 | 404 | 503)) => gemini_key_probe(key).await,
-        Err(e) => Err(e),
     }
 }
 
@@ -1003,88 +1219,6 @@ fn gemini_chat_models() -> [&'static str; 9] {
     ]
 }
 
-fn base64(data: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut result = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let n = (u32::from(chunk[0]) << 16)
-            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*chunk.get(2).unwrap_or(&0));
-        for i in 0..4 {
-            result.push(if i > chunk.len() {
-                '='
-            } else {
-                TABLE[((n >> (18 - 6 * i)) & 63) as usize] as char
-            });
-        }
-    }
-    result
-}
-
-async fn eleven_probe(base: &str, key: &str, model: &str) -> Result<(), Upstream> {
-    let file = reqwest::multipart::Part::bytes(silent_mp3())
-        .file_name("silence.mp3")
-        .mime_str("audio/mpeg")
-        .unwrap();
-    let form = reqwest::multipart::Form::new()
-        .text("model_id", model.to_owned())
-        .part("file", file)
-        .text("timestamps_granularity", "word")
-        .text("tag_audio_events", "false")
-        .text("diarize", "false");
-    let req = client()
-        .post(format!("{base}/speech-to-text"))
-        .header("xi-api-key", key)
-        .multipart(form);
-    call(req, PROBE_TIMEOUT).await.map(|_| ())
-}
-
-async fn transcribe_probe(
-    provider: &str,
-    base: &str,
-    key: &str,
-    model: &str,
-) -> Result<(), Upstream> {
-    use crate::transcribe::engine::{multipart_fields, required_text, uses_audio_chat};
-    if uses_audio_chat(provider, model) {
-        let messages = crate::transcribe::engine::audio_chat_messages(&silent_mp3(), "mp3", None);
-        let body = crate::ai::chat_body(model, &messages, 0.0, 256, None, false);
-        let reply: Value = call(
-            client()
-                .post(format!("{base}/chat/completions"))
-                .bearer_auth(key)
-                .json(&body),
-            PROBE_TIMEOUT,
-        )
-        .await?
-        .json()
-        .await
-        .map_err(|_| Upstream::Malformed)?;
-        return reply["choices"][0]["message"]["content"]
-            .as_str()
-            .map(|_| ())
-            .ok_or(Upstream::Malformed);
-    }
-    let file = reqwest::multipart::Part::bytes(silent_mp3()).file_name("silence.mp3");
-    let (fields, _) = multipart_fields(provider, model, None);
-    let form = fields.into_iter().fold(
-        reqwest::multipart::Form::new().part("file", file),
-        |form, (name, value)| form.text(name, value),
-    );
-    let req = client()
-        .post(format!("{base}/audio/transcriptions"))
-        .bearer_auth(key)
-        .multipart(form);
-    let response: Value = call(req, PROBE_TIMEOUT)
-        .await?
-        .json()
-        .await
-        .map_err(|_| Upstream::Malformed)?;
-    required_text(&response)
-        .map(|_| ())
-        .map_err(|_| Upstream::Malformed)
-}
-
 /// One second of silent MPEG-1 Layer III audio: 38 frames of 417 bytes (128 kbps, 44.1 kHz).
 fn silent_mp3() -> Vec<u8> {
     let mut frame = vec![0u8; 417];
@@ -1096,7 +1230,6 @@ fn probe_error(failure: Upstream) -> String {
     match failure {
         Upstream::Timeout => "The provider did not answer in time.".into(),
         Upstream::Unreachable => "Connection error.".into(),
-        Upstream::Malformed => "The provider returned an unexpected response.".into(),
         Upstream::Refused(401 | 403) => "The provider rejected the API key.".into(),
         Upstream::Refused(code) => format!("The provider answered with HTTP {code}."),
     }
@@ -1105,7 +1238,6 @@ fn probe_error(failure: Upstream) -> String {
 fn listing_error(failure: Upstream) -> AppError {
     const CODE: &str = "AI_PROVIDER_API_ERROR";
     match failure {
-        Upstream::Malformed => unreadable_catalog(),
         Upstream::Timeout => AppError::new(
             StatusCode::GATEWAY_TIMEOUT,
             CODE,
@@ -1330,7 +1462,28 @@ fn view(row: &Row) -> Value {
     let default_model = non_empty(row.default_model.clone())
         .or_else(|| transcription_model.clone())
         .or_else(|| enhancement_model.clone());
+    let mut capabilities = read_capabilities(row).unwrap_or_default();
+    for (audio, models) in [(true, &transcription_models), (false, &enhancement_models)] {
+        for model in models {
+            if !capabilities
+                .iter()
+                .any(|record| record.model == *model && record.protocol.is_audio() == audio)
+            {
+                capabilities.push(Capability::preset(&row.provider, model, audio));
+            }
+        }
+    }
+    for record in &mut capabilities {
+        record.configured = if record.protocol.is_audio() {
+            transcription_models.contains(&record.model)
+                || transcription_model.as_ref() == Some(&record.model)
+        } else {
+            enhancement_models.contains(&record.model)
+                || enhancement_model.as_ref() == Some(&record.model)
+        };
+    }
     json!({
+        "modelCapabilities": capabilities,
         "id": row.id,
         "provider": row.provider,
         "baseUrl": row.base_url,
@@ -1370,7 +1523,7 @@ async fn find(
 ) -> sqlx::Result<Option<Row>> {
     sqlx::query_as(
         "SELECT id, provider, api_key, base_url, default_model, \
-         transcription_model, enhancement_model, transcription_models, enhancement_models, \
+         transcription_model, enhancement_model, transcription_models, enhancement_models, model_capabilities, \
          is_default_transcription, is_default_enhancement, created_at FROM api_credentials WHERE id = ? AND user_id = ?",
     )
     .bind(id)
@@ -1416,7 +1569,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/v1", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
-        let models = live_catalog("Together AI", &base, "test-key", true)
+        let models = live_catalog("Together AI", &base, "test-key", true, &mut BTreeMap::new())
             .await
             .unwrap();
         assert_eq!(
@@ -1453,16 +1606,28 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/v1beta", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
-        let chat = live_catalog("Google Gemini", &base, "test-key", true)
-            .await
-            .unwrap();
+        let chat = live_catalog(
+            "Google Gemini",
+            &base,
+            "test-key",
+            true,
+            &mut BTreeMap::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             chat,
             BTreeMap::from([("gemini-new-flash".into(), "New Flash".into())])
         );
-        let audio = live_catalog("Google Gemini", &base, "test-key", false)
-            .await
-            .unwrap();
+        let audio = live_catalog(
+            "Google Gemini",
+            &base,
+            "test-key",
+            false,
+            &mut BTreeMap::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             audio,
             BTreeMap::from([
@@ -1493,7 +1658,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/v1", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
-        let models = live_catalog("ElevenLabs", &base, "test-key", false)
+        let models = live_catalog("ElevenLabs", &base, "test-key", false, &mut BTreeMap::new())
             .await
             .unwrap();
         assert_eq!(

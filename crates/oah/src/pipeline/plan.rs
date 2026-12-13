@@ -23,6 +23,18 @@ pub struct ChunkPolicy {
 }
 
 impl ChunkPolicy {
+    pub fn for_model(provider: &crate::ai::Provider, model: &str) -> Self {
+        let capability = provider.capability(model, true);
+        let mut policy = Self::for_provider(&provider.name);
+        if let Some(bytes) = capability.max_bytes {
+            policy.max_samples = policy.max_samples.min(bytes.saturating_sub(44) / 2);
+        }
+        if let Some(seconds) = capability.max_duration_seconds {
+            policy.max_samples = policy.max_samples.min(seconds.saturating_mul(16_000));
+        }
+        policy
+    }
+
     pub fn for_provider(provider: &str) -> Self {
         let max_bytes = match provider {
             "ElevenLabs" => 128 * 1024 * 1024,

@@ -357,7 +357,7 @@ async fn process(state: &AppState, job: &Job) -> Step<()> {
 
     let probs = speech_probs(state, &lease, &dir, &pcm, samples).await?;
     let spans = plan::speech_spans(&probs, samples);
-    let policy = plan::ChunkPolicy::for_provider(&provider.name);
+    let policy = plan::ChunkPolicy::for_model(&provider, &options.model);
     if policy.max_samples < 16_000 {
         return Err(Stop::Fail {
             code: "LimitError",
@@ -385,6 +385,7 @@ async fn process(state: &AppState, job: &Job) -> Step<()> {
         pcm: &pcm,
         dir: &dir,
     };
+    crate::ai::scheduler::record_audio_ms(duration_ms);
     transcribe_chunks(&ctx).await?;
 
     let rows: Vec<(String, Option<String>)> =
@@ -456,6 +457,11 @@ async fn ensure_request_fingerprint(
     options: &Options,
     policy: plan::ChunkPolicy,
 ) -> Step<()> {
+    let mut capability = provider.capability(&options.model, true);
+    capability.discovered = false;
+    capability.configured = false;
+    capability.verified = false;
+    capability.source = ai::capability::Source::Preset;
     let fields = serde_json::json!([
         provider.id,
         provider.name,
@@ -467,6 +473,7 @@ async fn ensure_request_fingerprint(
         policy.max_samples,
         policy.join_short_runs,
         policy.overlap_weak_cuts,
+        capability,
     ]);
     let fingerprint = hex::encode(Sha256::digest(fields.to_string()));
     let mut tx = crate::db::begin_write(db).await?;
@@ -864,7 +871,10 @@ async fn transcribe_one(ctx: &Ctx<'_>, index: i64, start: u64, end: u64) -> Step
         attempt += 1;
         mark_running(db, ctx.lease, index, attempt).await?;
         let response = tokio::select! {
-            result = transcribe::transcribe_file(ctx.state, ctx.provider, &wav_path, ctx.options) => result,
+            result = crate::ai::scheduler::audio_attempt(
+                attempt > 1,
+                transcribe::transcribe_file(ctx.state, ctx.provider, &wav_path, ctx.options),
+            ) => result,
             cancelled = wait_for_cancel(db, &ctx.lease.id) => return cancelled,
         };
         tracing::debug!(
@@ -1389,7 +1399,6 @@ mod tests {
             name: "OpenAI".into(),
             ..Default::default()
         };
-        let policy = plan::ChunkPolicy::for_provider(&provider.name);
         let mut options = Options {
             filename: "Fixture".into(),
             model: "whisper-1".into(),
@@ -1397,6 +1406,7 @@ mod tests {
             diarize: false,
             speaker_count: None,
         };
+        let policy = plan::ChunkPolicy::for_model(&provider, &options.model);
         ensure_request_fingerprint(&state.db, &lease, &provider, &options, policy)
             .await
             .unwrap();

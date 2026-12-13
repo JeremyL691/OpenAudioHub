@@ -292,7 +292,9 @@ pub async fn complete(
     on_text: impl Fn(&str) + Send + 'static,
     on_thinking: impl Fn() + Send + 'static,
 ) -> Result<Completion, StreamError> {
-    if provider.name == "Google Gemini" {
+    if provider.capability(&provider.chat_model(), false).protocol
+        == crate::ai::capability::Protocol::GeminiChat
+    {
         return gemini(
             provider,
             messages,
@@ -335,7 +337,7 @@ async fn openai(
     let model = provider.chat_model();
     let (effort, budget) = openai_body_flags(effort, budget);
     let body = chat_body(
-        &model,
+        &provider.capability(&model, false),
         messages,
         temperature,
         budget,

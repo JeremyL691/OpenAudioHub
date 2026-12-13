@@ -355,6 +355,18 @@
         }
     },
     "providers": {
+        "chatParameters": "聊天参数",
+        "source": {
+            "preset": "预设",
+            "catalog": "上游目录",
+            "custom": "自定义"
+        },
+        "requestProtocol": "请求协议",
+        "protocolTranscription": "OpenAI 兼容音频转写",
+        "protocolAudioChat": "聊天补全音频输入",
+        "modelDiscovered": "已发现",
+        "modelConfigured": "已配置",
+        "modelVerified": "已验证",
         "tabsAria": "AI 服务商设置",
         "tabProviders": "服务商",
         "loading": "正在加载服务商",
