@@ -52,6 +52,7 @@ Returns the conversation, its preference, the revision in use and whether a ques
 }
 ```
 
+- When no explicit conversation preference has been stored yet, `preference.providerId` and `preference.provider` report the user's resolved default enhancement provider so client preference patches never mismatch provider and model ids.
 - `turns` is the newest page first, 50 turns per page. `before` takes the `seq` of an older turn to page further back.
 - `canAsk` is false with a `blockedReason` of `noTranscript`, `noProvider`, `providerMissing` or `busy` when a question cannot go out. It does not hide history.
 - A turn in `turns` has `id`, `seq`, `question`, `answer`, `status`, `citations`, `partial`, `provider`, `model`, `effort`, `createdAt`, `finishedAt` and, when it failed, `error`. `partial` is true when only part of a long transcript was searched for the answer. `current` is false when the turn was answered from a transcript revision other than the one in use; its citations then carry text only.
@@ -103,6 +104,8 @@ Server-sent events for one turn. Auth: session. The response is `private, no-sto
 - The first event is always `snapshot`.
 - Live tokens and deltas stream directly through an in-process broadcast channel as they arrive from the provider, with periodic database checkpoints for reconnection resilience.
 - When an upstream provider answers with a complete JSON body instead of an event stream, the content is parsed and delivered as a completed answer.
+- Mid-stream SSE JSON error frames (`{"error": ...}`) end the turn as `failed` with `AI_PROVIDER_API_ERROR` instead of completing truncated text.
+- On Google Gemini, Gemini 2.5 models map effort choices to `thinkingConfig.thinkingBudget` while Gemini 3 and 4 models map effort choices to `thinkingConfig.thinkingLevel` (clamping `xhigh` and `max` to `high`), and a `MAX_TOKENS` finish reason with no answer text reports `AI_REASONING_EXHAUSTED`.
 - `version` grows with each saved change. A client that loses events reconnects and reads the new snapshot instead of asking the provider again.
 - The web client retries network failures and an EOF before a terminal event up to five total connection attempts, waiting 500, 1000, 2000 and 4000 milliseconds between attempts. A snapshot replaces the displayed answer before new deltas are appended. After the last failure it reports "The connection to the answer was lost." Closing the view cancels pending retries; a final snapshot, final state or `done` ends the watch.
 - Terminal state events and `done` are broadcast only after the final turn is persisted, so a client reloading on either observes a final status. A persistence error is logged rather than announcing an unsaved outcome.
@@ -242,7 +245,8 @@ Token limits described here bound what is asked of the provider through its own 
 | `AI_PROVIDER_NOT_CONFIGURED` | 400 | No provider can enhance. |
 | `CONFLICT` | 409 | Another answer is already running. |
 | `REVISION_CHANGED` | 409 | The transcript changed before the question was accepted. |
-| `AI_PROVIDER_API_ERROR` | in the turn | The provider rejected the key, rate-limited, or answered an error. |
+| `AI_AUTH_FAILED` | in the turn | The provider rejected the API key (HTTP 401 or 403). |
+| `AI_PROVIDER_API_ERROR` | in the turn | The provider rate-limited, answered an error, or emitted a streaming error frame. |
 | `AI_PROVIDER_TIMEOUT` | in the turn | A provider call passed its 300 s limit. |
 | `AI_EMPTY_RESPONSE` | in the turn | The model returned no text. |
 | `AI_REASONING_EXHAUSTED` | in the turn | Output tokens were exhausted during reasoning before an answer was generated. |

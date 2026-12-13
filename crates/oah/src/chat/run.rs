@@ -409,10 +409,15 @@ async fn read_all(session: &mut Session<'_>, group_chars: usize) -> Result<Strin
             },
         ]);
         let input = estimate_tokens(&messages);
-        if let Err((code, message)) = session.budget.reserve(input, NOTE_OUTPUT) {
+        let note_budget = crate::ai::safe_output_budget(
+            &session.job.provider.name,
+            &session.job.provider.chat_model(),
+            NOTE_OUTPUT,
+        );
+        if let Err((code, message)) = session.budget.reserve(input, note_budget) {
             return Err(Outcome::failed(code, message));
         }
-        let answer = call(session, &messages, NOTE_OUTPUT).await?;
+        let answer = call(session, &messages, note_budget).await?;
         notes.push(format!(
             "Part {} of {}:\n{}",
             index + 1,
@@ -433,7 +438,11 @@ async fn write(
     let input = estimate_tokens(&messages);
     let room = session.context.saturating_sub(input);
     let mut budget = session.budget;
-    let output = answer_output(session.context).min(room.max(MIN_OUTPUT_TOKENS as usize) as u32);
+    let output = crate::ai::safe_output_budget(
+        &session.job.provider.name,
+        &session.job.provider.chat_model(),
+        answer_output(session.context).min(room.max(MIN_OUTPUT_TOKENS as usize) as u32),
+    );
     if let Err((code, message)) = budget.reserve(input, output) {
         return Outcome::failed(code, message);
     }

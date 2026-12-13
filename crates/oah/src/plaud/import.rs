@@ -89,16 +89,17 @@ pub(crate) async fn download_to_temp(
     })
 }
 
-/// Downloads a recording's original audio to the active storage backend and returns where it went.
-/// The bytes go to a temporary file, are fsynced, and only then get their final name.
-pub async fn store_audio(
+/// Downloads a recording's original audio to the active storage backend using an explicit
+/// Plaud 4.0 object preference. The bytes go to a temporary file, are fsynced, and only then
+/// get their final name.
+pub async fn store_audio_with(
     state: &AppState,
     user_id: &str,
     client: &Client,
     file_id: &str,
+    pref: AudioPreference,
 ) -> Result<Stored, ItemError> {
-    let downloaded =
-        download_to_temp(state, user_id, client, file_id, AudioPreference::Default).await?;
+    let downloaded = download_to_temp(state, user_id, client, file_id, pref).await?;
     stage_downloaded(state, user_id, file_id, downloaded).await
 }
 

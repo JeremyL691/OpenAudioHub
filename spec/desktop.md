@@ -32,7 +32,8 @@ This file specifies the macOS desktop app: what it does at start and quit, what 
 | `openaudiohub.sqlite`, `-wal`, `-shm` | The SQLite database. The `-wal` and `-shm` files exist while the app runs. |
 | `storage/` | Audio files and other stored media. Pipeline working folders are in `storage/.pipeline/<job id>/`. |
 | `backups/` | Database copies made before an upgrade, named `<stamp>-before-<version>.sqlite` (section 3.5). |
-| `main.log`, `main.log.1` | The app log and its previous copy (section 2.6). |
+| `main.log`, `main.log.1` | The desktop shell log and its previous copy (section 2.6). |
+| `server.log`, `server.log.1` | The embedded server log and its previous copy, created with mode 0600 (section 2.6). |
 | `.instance.lock` | Lock file that holds the single-copy lock (section 3.3). |
 
 The window's browser data (cookies, local storage) is kept by the framework's default webview store, outside the data folder.
@@ -109,9 +110,10 @@ The window's browser data (cookies, local storage) is kept by the framework's de
 ### 2.6 Log
 
 - `main.log` is in the data folder. Each line is the UTC time in ISO 8601 form with milliseconds (for example `2026-10-16T08:00:00.000Z`), a space, and the message. Each line is also written to standard error.
-- When `main.log` reaches 5 MiB, it is renamed to `main.log.1`, replacing the previous `main.log.1`.
+- `server.log` is in the data folder and records embedded server `tracing` events (filtered by `OAH_LOG`, defaulting to `info`). On Unix it is opened with `O_NOFOLLOW | O_NONBLOCK`, verified via `fstat` to be a regular file owned by the current user with `st_nlink == 1`, and tightened to mode `0600` via `fchmod`.
+- When `main.log` or `server.log` reaches 5 MiB, it is renamed to `main.log.1` or `server.log.1`, replacing the previous regular rotated copy only when rename succeeds. If rotation fails (for example when the backup path is not a replaceable regular file), the backup is preserved and writes stop rather than growing past the cap unboundedly.
 - A failed write is dropped. Logging never stops the app.
-- Logs never contain tokens, keys, passwords, the launch code or export contents.
+- Logs never contain tokens, keys, passwords, the launch code, export contents, or raw upstream HTTP 400/422 error bodies (only status codes and structured error categories are logged).
 - Lines written: `main process started`; `not started: <disk message>`; `could not start: <reason>`; `app port is now <port>`; `window opened on port <port>`; `database backup written before the upgrade: <path>`; `could not save config.json: <reason>`; the key export events (section 6.4); the Plaud events (section 10.3); download and file-save failures (section 8).
 
 ## 3. Start and stop

@@ -2,7 +2,6 @@
 //! Google Gemini and ElevenLabs use their own APIs; every other preset is OpenAI-compatible.
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use axum::Json;
@@ -16,7 +15,10 @@ use sqlx::{Sqlite, Transaction};
 
 use crate::AppState;
 use crate::ai::{
-    PRESETS, Preset, base_url, can_enhance, can_transcribe, client, is_transcription_model,
+    PRESETS, Preset, allows_empty_key, base_url, can_enhance, can_transcribe, client,
+    extract_upstream_error, gemini_base_url, gemini_client_for, gemini_endpoint_for,
+    gemini_interactions_endpoint, is_reasoning_or_gpt5_model, is_transcription_model,
+    no_redirect_client, read_error_body, with_bearer_auth,
 };
 use crate::auth::CurrentUser;
 use crate::db::now_ms;
@@ -26,8 +28,45 @@ use crate::time::iso;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 const LIST_TIMEOUT: Duration = Duration::from_secs(10);
-/// Chat model ids containing these words are not offered (shortcut: guessed pattern, the spec does not name one).
-const EXCLUDED_CHAT_MODELS: &[&str] = &["embed", "rerank", "tts"];
+const EXCLUDED_CHAT_MODELS: &[&str] = &[
+    "embed",
+    "bge-",
+    "gte-",
+    "rerank",
+    "tts",
+    "kokoro",
+    "cosyvoice",
+    "fish-speech",
+    "dall-e",
+    "imagen",
+    "flux",
+    "stable-diffusion",
+    "sdxl",
+    "midjourney",
+    "cogview",
+    "kolors",
+    "janus",
+    "moderation",
+    "realtime",
+];
+
+fn is_excluded_chat_model(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    EXCLUDED_CHAT_MODELS.iter().any(|word| lower.contains(word)) || is_transcription_model(id)
+}
+
+fn allow_local_deployment(state: &AppState) -> bool {
+    state.config.desktop.is_some() || !state.config.multi_user
+}
+
+fn same_url_origin(a: &str, b: &str) -> bool {
+    let (Ok(ua), Ok(ub)) = (reqwest::Url::parse(a.trim()), reqwest::Url::parse(b.trim())) else {
+        return false;
+    };
+    ua.scheme() == ub.scheme()
+        && ua.host_str().map(str::to_ascii_lowercase) == ub.host_str().map(str::to_ascii_lowercase)
+        && ua.port_or_known_default() == ub.port_or_known_default()
+}
 
 #[derive(sqlx::FromRow)]
 struct Row {
@@ -88,6 +127,22 @@ struct ModelsBody {
     kind: Option<String>,
     #[serde(default)]
     refresh: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ListedResponse {
+    Wrapped(Listed),
+    Bare(Vec<ListedModel>),
+}
+
+impl ListedResponse {
+    fn into_vec(self) -> Vec<ListedModel> {
+        match self {
+            Self::Wrapped(listed) => listed.data,
+            Self::Bare(models) => models,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -197,31 +252,30 @@ async fn saved_chat_models(
             models.push(json!({ "id": id, "name": id }));
         }
     }
+    let allow_local = allow_local_deployment(&state);
     if row.provider == "Google Gemini" {
         for id in gemini_chat_models() {
             if !models.iter().any(|m| m["id"].as_str() == Some(id)) {
                 models.push(json!({ "id": id, "name": id }));
             }
         }
-    } else if preset.is_some_and(|p| p.lists_chat) {
+    } else if preset.is_some_and(|p| p.lists_chat)
+        && !base.is_empty()
+        && (!api_key.trim().is_empty() || allows_empty_key(&row.provider, &base, allow_local))
+    {
         let request = crate::ai::with_provider_headers(
-            crate::ai::client()
-                .get(format!("{base}/models"))
-                .bearer_auth(&api_key),
+            with_bearer_auth(client().get(format!("{base}/models")), &api_key),
             &row.provider,
             &base,
         );
         let mut upstream_models: Vec<Value> = Vec::new();
         if let Ok(response) = request.timeout(LIST_TIMEOUT).send().await
-            && let Ok(listed) = response.json::<Listed>().await
+            && response.status().is_success()
+            && let Ok(listed) = response.json::<ListedResponse>().await
         {
-            for model in listed.data {
+            for model in listed.into_vec() {
                 let id = model.id;
-                let lower = id.to_lowercase();
-                if EXCLUDED_CHAT_MODELS.iter().any(|word| lower.contains(word)) {
-                    continue;
-                }
-                if is_transcription_model(&id) {
+                if is_excluded_chat_model(&id) {
                     continue;
                 }
                 upstream_models
@@ -266,10 +320,22 @@ async fn create(
     user: CurrentUser,
     Json(body): Json<ProviderBody>,
 ) -> ApiResult<Json<Value>> {
+    let allow_local = allow_local_deployment(&state);
     let provider = non_empty(body.provider).ok_or_else(|| missing("provider"))?;
-    let api_key = non_empty(body.api_key).ok_or_else(|| missing("apiKey"))?;
     let preset = preset_for_use(&provider)?;
-    validate_provider_base(&provider, body.base_url.as_deref())?;
+    let resolved_base = base_url(body.base_url.clone(), preset);
+    let api_key = match non_empty(body.api_key) {
+        Some(key) => key,
+        None if allows_empty_key(&provider, &resolved_base, allow_local) => String::new(),
+        None => return Err(missing("apiKey")),
+    };
+    validate_provider_base(
+        &provider,
+        body.base_url.as_deref(),
+        &resolved_base,
+        allow_local,
+    )
+    .await?;
     if body.is_default_enhancement && !can_enhance(&provider) {
         return Err(refuse("isDefaultEnhancement"));
     }
@@ -341,22 +407,42 @@ async fn update(
     Path(id): Path<String>,
     Json(body): Json<ProviderBody>,
 ) -> ApiResult<Json<Value>> {
+    let allow_local = allow_local_deployment(&state);
     let mut tx = crate::db::begin_write(&state.db).await?;
     let row = find(&mut *tx, &user.id, &id)
         .await?
         .ok_or_else(missing_provider)?;
-    validate_provider_base(&row.provider, body.base_url.as_deref())?;
+    let preset = preset_for_use(&row.provider)?;
+    let effective_base = base_url(body.base_url.clone(), preset);
+    // A missing or empty key keeps the stored one, validated against the final effective base URL.
+    let (api_key, plain_key) = match non_empty(body.api_key) {
+        Some(key) => (state.config.field_key.encrypt(&key), key),
+        None => {
+            let existing = state
+                .config
+                .field_key
+                .decrypt(&row.api_key)
+                .map_err(AppError::internal)?;
+            (row.api_key, existing)
+        }
+    };
+    if plain_key.trim().is_empty() && !allows_empty_key(&row.provider, &effective_base, allow_local)
+    {
+        return Err(missing("apiKey"));
+    }
+    validate_provider_base(
+        &row.provider,
+        body.base_url.as_deref(),
+        &effective_base,
+        allow_local,
+    )
+    .await?;
     if body.is_default_enhancement && !can_enhance(&row.provider) {
         return Err(refuse("isDefaultEnhancement"));
     }
     if body.is_default_transcription && !can_transcribe(&row.provider) {
         return Err(refuse("isDefaultTranscription"));
     }
-    // A missing or empty key keeps the stored one.
-    let api_key = match non_empty(body.api_key) {
-        Some(key) => state.config.field_key.encrypt(&key),
-        None => row.api_key,
-    };
     let normalized = normalize_models(
         &row.provider,
         body.default_model,
@@ -521,6 +607,7 @@ async fn probe(
     user: CurrentUser,
     Json(body): Json<TestBody>,
 ) -> ApiResult<Json<Value>> {
+    let allow_local = allow_local_deployment(&state);
     let stored = match non_empty(body.id) {
         Some(id) => Some(
             find(&state.db, &user.id, &id)
@@ -529,24 +616,53 @@ async fn probe(
         ),
         None => None,
     };
-    let key = match (non_empty(body.api_key), &stored) {
-        (Some(key), _) => key,
-        (None, Some(row)) => state
-            .config
-            .field_key
-            .decrypt(&row.api_key)
-            .map_err(AppError::internal)?,
-        (None, None) => return Err(missing("apiKey")),
-    };
     let provider = non_empty(body.provider)
         .or_else(|| stored.as_ref().map(|row| row.provider.clone()))
         .ok_or_else(|| missing("provider"))?;
     let preset = preset_for_use(&provider)?;
+    let requested_raw_base = non_empty(body.base_url);
     let base = base_url(
-        non_empty(body.base_url).or_else(|| stored.as_ref().and_then(|row| row.base_url.clone())),
+        requested_raw_base
+            .clone()
+            .or_else(|| stored.as_ref().and_then(|row| row.base_url.clone())),
         preset,
     );
-    validate_provider_base(&provider, Some(&base))?;
+    let key = match (non_empty(body.api_key), &stored) {
+        (Some(key), _) => key,
+        (None, Some(row)) => {
+            let stored_base =
+                base_url(row.base_url.clone(), crate::ai::preset_named(&row.provider));
+            if provider != row.provider
+                || (requested_raw_base.is_some() && !same_url_origin(&stored_base, &base))
+            {
+                return Err(AppError::bad_request(
+                    "MISSING_REQUIRED_FIELD",
+                    "apiKey is required when testing a different provider origin",
+                )
+                .detail("field", "apiKey"));
+            }
+            let decrypted = state
+                .config
+                .field_key
+                .decrypt(&row.api_key)
+                .map_err(AppError::internal)?;
+            if decrypted.trim().is_empty() && !allows_empty_key(&provider, &base, allow_local) {
+                return Err(missing("apiKey"));
+            }
+            decrypted
+        }
+        (None, None) if allows_empty_key(&provider, &base, allow_local) => String::new(),
+        (None, None) => return Err(missing("apiKey")),
+    };
+    validate_provider_base(
+        &provider,
+        requested_raw_base
+            .as_deref()
+            .or_else(|| stored.as_ref().and_then(|row| row.base_url.as_deref())),
+        &base,
+        allow_local,
+    )
+    .await?;
     let model = non_empty(body.model).or_else(|| {
         if body.kind.as_deref() == Some("chat") {
             stored
@@ -604,14 +720,16 @@ async fn probe(
     };
     let started = Instant::now();
     let outcome = if provider == "Google Gemini" && transcription {
-        gemini_audio_probe(&base, &key, &model).await
+        gemini_audio_probe(&base, &key, &model, allow_local).await
     } else if provider == "Google Gemini" {
-        gemini_chat_probe(&base, &key, &model).await
+        gemini_chat_probe(&base, &key, &model, allow_local).await
     } else if transcription {
         if provider == "ElevenLabs" {
             eleven_probe(&base, &key, &model).await
+        } else if preset.is_some_and(|p| p.chat_transcription) {
+            chat_audio_probe(&provider, &base, &key, &model).await
         } else {
-            transcribe_probe(&base, &key, &model).await
+            transcribe_probe(&provider, &base, &key, &model).await
         }
     } else {
         chat_probe(&provider, &base, &key, &model).await
@@ -635,8 +753,17 @@ async fn models(
     if body.refresh {
         return refresh_models(&state, &user, body).await;
     }
+    let allow_local = allow_local_deployment(&state);
     let provider = non_empty(body.provider).ok_or_else(|| missing("provider"))?;
-    let key = non_empty(body.api_key).ok_or_else(|| missing("apiKey"))?;
+    let preset_opt = preset_for_use(&provider)?;
+    let raw_base = non_empty(body.base_url);
+    let resolved_base = base_url(raw_base.clone(), preset_opt);
+    let key = match non_empty(body.api_key) {
+        Some(key) => key,
+        None if allows_empty_key(&provider, &resolved_base, allow_local) => String::new(),
+        None => return Err(missing("apiKey")),
+    };
+    validate_provider_base(&provider, raw_base.as_deref(), &resolved_base, allow_local).await?;
     let chat = body.kind.as_deref() == Some("chat");
     if provider == "Google Gemini" {
         let list: &[&str] = if chat {
@@ -651,40 +778,37 @@ async fn models(
         return Ok(Json(json!({"models": models})));
     }
     if provider == "ElevenLabs" && !chat {
-        let models = [
-            "scribe_v2",
-            "scribe_v2_realtime",
-            "scribe_v2_medical",
-            "scribe_v1",
-        ]
-        .into_iter()
-        .map(|id| json!({"id":id,"name":id}))
-        .collect::<Vec<_>>();
+        let models = ["scribe_v2", "scribe_v2_medical", "scribe_v1"]
+            .into_iter()
+            .map(|id| json!({"id":id,"name":id}))
+            .collect::<Vec<_>>();
         return Ok(Json(json!({"models":models})));
     }
     // Anything other than chat is audio, as the spec says.
-    let Some(preset) =
-        preset_for_use(&provider)?.filter(|p| if chat { p.lists_chat } else { p.lists_audio })
+    let Some(preset) = preset_opt.filter(|p| if chat { p.lists_chat } else { p.lists_audio })
     else {
         return Ok(Json(json!({ "models": [] })));
     };
-    let base = base_url(non_empty(body.base_url), Some(preset));
-    validate_provider_base(&provider, Some(&base))?;
+    let base = base_url(raw_base, Some(preset));
     let url = format!("{base}/models");
-    let req =
-        crate::ai::with_provider_headers(client().get(url).bearer_auth(&key), &provider, &base);
-    let res = call(req, LIST_TIMEOUT).await.map_err(listing_error)?;
-    let listed: Listed = res.json().await.map_err(|_| {
+    let req = crate::ai::with_provider_headers(
+        with_bearer_auth(client().get(url), &key),
+        &provider,
+        &base,
+    );
+    let res = call(req, LIST_TIMEOUT, &key).await.map_err(listing_error)?;
+    let listed: ListedResponse = res.json().await.map_err(|_| {
         AppError::new(
             StatusCode::BAD_GATEWAY,
             "AI_PROVIDER_API_ERROR",
             "The provider sent an unreadable reply.",
         )
     })?;
+    let items = listed.into_vec();
     let models = if chat {
-        chat_models(listed.data)
+        chat_models(items)
     } else {
-        audio_models(listed.data)
+        audio_models(items)
     };
     Ok(Json(json!({ "models": models })))
 }
@@ -694,6 +818,7 @@ async fn refresh_models(
     user: &CurrentUser,
     body: ModelsBody,
 ) -> ApiResult<Json<Value>> {
+    let allow_local = allow_local_deployment(state);
     let stored = match non_empty(body.id) {
         Some(id) => Some(
             find(&state.db, &user.id, &id)
@@ -702,53 +827,69 @@ async fn refresh_models(
         ),
         None => None,
     };
-    let provider = stored
-        .as_ref()
-        .map(|row| row.provider.clone())
-        .or_else(|| non_empty(body.provider))
-        .ok_or_else(|| missing("provider"))?;
+    let requested_provider = non_empty(body.provider);
+    let provider = match (&stored, requested_provider) {
+        (Some(row), Some(req)) if req != row.provider => {
+            return Err(AppError::bad_request(
+                "INVALID_INPUT",
+                "Saved provider key cannot be reused with a different provider",
+            )
+            .detail("field", "provider"));
+        }
+        (Some(row), _) => row.provider.clone(),
+        (None, Some(req)) => req,
+        (None, None) => return Err(missing("provider")),
+    };
+    let preset_opt = preset_for_use(&provider)?;
+    let raw_base = match body.base_url {
+        Some(base) => non_empty(Some(base)),
+        None => stored.as_ref().and_then(|row| row.base_url.clone()),
+    };
+    let resolved_base = base_url(raw_base.clone(), preset_opt);
     let key = match (non_empty(body.api_key), &stored) {
         (Some(key), _) => key,
-        (None, Some(row)) => state
-            .config
-            .field_key
-            .decrypt(&row.api_key)
-            .map_err(AppError::internal)?,
+        (None, Some(row)) => {
+            let stored_base = base_url(row.base_url.clone(), preset_opt);
+            if !same_url_origin(&stored_base, &resolved_base) {
+                return Err(AppError::bad_request(
+                    "INVALID_INPUT",
+                    "Enter an API key when changing the provider base URL origin",
+                )
+                .detail("field", "apiKey"));
+            }
+            let decrypted = state
+                .config
+                .field_key
+                .decrypt(&row.api_key)
+                .map_err(AppError::internal)?;
+            if decrypted.trim().is_empty()
+                && !allows_empty_key(&provider, &resolved_base, allow_local)
+            {
+                return Err(missing("apiKey"));
+            }
+            decrypted
+        }
+        (None, None) if allows_empty_key(&provider, &resolved_base, allow_local) => String::new(),
         (None, None) => return Err(missing("apiKey")),
     };
+    validate_provider_base(&provider, raw_base.as_deref(), &resolved_base, allow_local).await?;
     let chat = body.kind.as_deref() == Some("chat");
     if (chat && !can_enhance(&provider)) || (!chat && !can_transcribe(&provider)) {
         return Ok(Json(json!({ "models": [] })));
     }
-    let base = base_url(
-        match body.base_url {
-            Some(base) => non_empty(Some(base)),
-            None => stored.and_then(|row| row.base_url),
-        },
-        crate::ai::preset_named(&provider),
-    );
-    let invalid_base = || {
-        AppError::bad_request("INVALID_INPUT", "Invalid provider base URL")
-            .detail("field", "baseUrl")
-    };
-    if !reqwest::Url::parse(&base).is_ok_and(|url| {
-        matches!(url.scheme(), "http" | "https")
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.query().is_none()
-            && url.fragment().is_none()
-    }) {
-        return Err(invalid_base());
-    }
     let base = if provider == "Google Gemini" {
-        crate::ai::gemini_base(&base).ok_or_else(invalid_base)?
+        crate::ai::gemini_base_url(raw_base.as_deref().unwrap_or(""), allow_local)
+            .map_err(|e| AppError::bad_request(e.code, e.message).detail("field", "baseUrl"))?
     } else {
-        base
+        resolved_base
     };
 
-    let catalog = tokio::time::timeout(LIST_TIMEOUT, live_catalog(&provider, &base, &key, chat))
-        .await
-        .map_err(|_| listing_error(Upstream::Timeout))??;
+    let catalog = tokio::time::timeout(
+        LIST_TIMEOUT,
+        live_catalog(&provider, &base, &key, chat, allow_local),
+    )
+    .await
+    .map_err(|_| listing_error(Upstream::Timeout))??;
     let models: Vec<_> = catalog
         .into_iter()
         .map(|(id, name)| json!({ "id": id, "name": name }))
@@ -761,14 +902,8 @@ async fn live_catalog(
     base: &str,
     key: &str,
     chat: bool,
+    allow_local: bool,
 ) -> ApiResult<BTreeMap<String, String>> {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    let client = CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .expect("HTTP client with fixed settings builds")
-    });
     let url = format!("{base}/models");
     let mut models = BTreeMap::new();
     let mut add = |id: String, name: Option<String>| {
@@ -780,6 +915,9 @@ async fn live_catalog(
         }
     };
     if provider == "Google Gemini" {
+        let client = crate::ai::gemini_client_for(base, allow_local)
+            .await
+            .map_err(|e| AppError::bad_request(e.code, e.message).detail("field", "baseUrl"))?;
         let mut url = reqwest::Url::parse(&url).map_err(|_| unreadable_catalog())?;
         let mut token: Option<String> = None;
         let mut seen = HashSet::new();
@@ -792,7 +930,7 @@ async fn live_catalog(
                 }
             }
             let page: GeminiCatalog =
-                catalog_reply(client.get(url.clone()).header("x-goog-api-key", key)).await?;
+                catalog_reply(client.get(url.clone()).header("x-goog-api-key", key), key).await?;
             for model in page.models {
                 let Some(id) = model.name.strip_prefix("models/") else {
                     continue;
@@ -819,17 +957,23 @@ async fn live_catalog(
             token = Some(next);
         }
     } else if provider == "ElevenLabs" {
+        let client = crate::ai::no_redirect_client();
         let listed: Vec<ElevenModel> =
-            catalog_reply(client.get(&url).header("xi-api-key", key)).await?;
+            catalog_reply(client.get(&url).header("xi-api-key", key), key).await?;
         for model in listed {
             if is_transcription_model(&model.model_id) {
                 add(model.model_id, model.name);
             }
         }
     } else {
-        let request =
-            crate::ai::with_provider_headers(client.get(&url).bearer_auth(key), provider, base);
-        let (Catalog::Wrapped { data } | Catalog::Array(data)) = catalog_reply(request).await?;
+        let client = crate::ai::no_redirect_client();
+        let request = crate::ai::with_provider_headers(
+            with_bearer_auth(client.get(&url), key),
+            provider,
+            base,
+        );
+        let (Catalog::Wrapped { data } | Catalog::Array(data)) =
+            catalog_reply(request, key).await?;
         for model in data {
             let eligible = if chat {
                 eligible_chat_model(&model.id)
@@ -856,8 +1000,9 @@ fn eligible_chat_model(id: &str) -> bool {
 
 async fn catalog_reply<T: serde::de::DeserializeOwned>(
     request: reqwest::RequestBuilder,
+    secret: &str,
 ) -> ApiResult<T> {
-    call(request, LIST_TIMEOUT)
+    call(request, LIST_TIMEOUT, secret)
         .await
         .map_err(listing_error)?
         .json()
@@ -875,17 +1020,17 @@ fn unreadable_catalog() -> AppError {
 
 // ---- upstream calls -------------------------------------------------------
 
-/// Why an upstream call failed. Provider text is never kept.
-#[derive(Clone, Copy)]
+/// Why an upstream call failed.
 enum Upstream {
     Timeout,
     Unreachable,
-    Refused(u16),
+    Refused(u16, Option<String>),
 }
 
 async fn call(
     req: reqwest::RequestBuilder,
     timeout: Duration,
+    secret: &str,
 ) -> Result<reqwest::Response, Upstream> {
     let res = req.timeout(timeout).send().await.map_err(|e| {
         if e.is_timeout() {
@@ -897,63 +1042,130 @@ async fn call(
     if res.status().is_success() {
         Ok(res)
     } else {
-        Err(Upstream::Refused(res.status().as_u16()))
+        let code = res.status().as_u16();
+        let detail = if matches!(code, 400 | 422) {
+            read_error_body(res)
+                .await
+                .and_then(|raw| extract_upstream_error(&raw, secret))
+        } else {
+            None
+        };
+        Err(Upstream::Refused(code, detail))
     }
 }
 
 async fn chat_probe(provider: &str, base: &str, key: &str, model: &str) -> Result<(), Upstream> {
-    let body = json!({
+    let mut body = json!({
         "model": model,
         "messages": [{ "role": "user", "content": "Reply with OK." }],
-        "max_tokens": 16,
     });
-    let req = client()
-        .post(format!("{base}/chat/completions"))
-        .bearer_auth(key)
-        .json(&body);
+    if is_reasoning_or_gpt5_model(model) {
+        body["max_completion_tokens"] = 16.into();
+    } else {
+        body["max_tokens"] = 16.into();
+    }
+    let req = with_bearer_auth(client().post(format!("{base}/chat/completions")), key).json(&body);
     let req = crate::ai::with_provider_headers(req, provider, base);
-    call(req, PROBE_TIMEOUT).await.map(|_| ())
+    call(req, PROBE_TIMEOUT, key).await.map(|_| ())
 }
 
-async fn gemini_key_probe(key: &str) -> Result<(), Upstream> {
-    let req = client()
-        .get("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1")
-        .header("x-goog-api-key", key);
-    call(req, PROBE_TIMEOUT).await.map(|_| ())
+async fn chat_audio_probe(
+    provider: &str,
+    base: &str,
+    key: &str,
+    model: &str,
+) -> Result<(), Upstream> {
+    let encoded = base64(&silent_mp3());
+    let mut body = json!({
+        "model": model,
+        "messages": [{
+            "role": "user",
+            "content": [
+                { "type": "text", "text": "Transcribe the attached audio verbatim." },
+                { "type": "input_audio", "input_audio": { "data": encoded, "format": "mp3" } }
+            ]
+        }],
+    });
+    if is_reasoning_or_gpt5_model(model) {
+        body["max_completion_tokens"] = 16.into();
+    } else {
+        body["max_tokens"] = 16.into();
+    }
+    let req = with_bearer_auth(client().post(format!("{base}/chat/completions")), key).json(&body);
+    let req = crate::ai::with_provider_headers(req, provider, base);
+    call(req, PROBE_TIMEOUT, key).await.map(|_| ())
 }
 
-async fn gemini_chat_probe(base: &str, key: &str, model: &str) -> Result<(), Upstream> {
-    let url = crate::ai::gemini_endpoint(base, model, "generateContent");
-    let req = client()
+async fn gemini_chat_probe(
+    base: &str,
+    key: &str,
+    model: &str,
+    allow_local: bool,
+) -> Result<(), Upstream> {
+    let url = gemini_endpoint_for(base, model, "generateContent", allow_local)
+        .map_err(|_| Upstream::Unreachable)?;
+    let http = gemini_client_for(&url, allow_local)
+        .await
+        .map_err(|_| Upstream::Unreachable)?;
+    let req = http
         .post(url)
         .header("x-goog-api-key", key)
         .json(&json!({"contents":[{"parts":[{"text":"Reply with OK."}]}],"generationConfig":{"maxOutputTokens":16,"temperature":0}}));
-    match call(req, PROBE_TIMEOUT).await {
-        Ok(_) => Ok(()),
-        Err(Upstream::Refused(400 | 404 | 503)) => gemini_key_probe(key).await,
-        Err(e) => Err(e),
-    }
+    call(req, PROBE_TIMEOUT, key).await.map(|_| ())
 }
 
-async fn gemini_audio_probe(base: &str, key: &str, model: &str) -> Result<(), Upstream> {
-    if model.contains("transcribe") {
-        return gemini_key_probe(key).await;
-    }
+async fn gemini_audio_probe(
+    base: &str,
+    key: &str,
+    model: &str,
+    allow_local: bool,
+) -> Result<(), Upstream> {
     let audio = silent_mp3();
     let encoded = base64(&audio);
-    let url = crate::ai::gemini_endpoint(base, model, "generateContent");
-    let req = client()
+    if model.contains("transcribe") {
+        let model_id = if model.starts_with("models/") {
+            model.to_owned()
+        } else {
+            format!("models/{model}")
+        };
+        let url =
+            gemini_interactions_endpoint(base, allow_local).map_err(|_| Upstream::Unreachable)?;
+        let http = gemini_client_for(&url, allow_local)
+            .await
+            .map_err(|_| Upstream::Unreachable)?;
+        let req = http
+            .post(url)
+            .header("x-goog-api-key", key)
+            .header("Api-Revision", "2026-05-20")
+            .json(&json!({
+                "model": model_id,
+                "store": false,
+                "input": [{
+                    "type": "audio",
+                    "data": encoded,
+                    "mime_type": "audio/mp3"
+                }],
+                "generation_config": {
+                    "transcription_config": {
+                        "mode": { "type": "verbatim" }
+                    }
+                }
+            }));
+        return call(req, PROBE_TIMEOUT, key).await.map(|_| ());
+    }
+    let url = gemini_endpoint_for(base, model, "generateContent", allow_local)
+        .map_err(|_| Upstream::Unreachable)?;
+    let http = gemini_client_for(&url, allow_local)
+        .await
+        .map_err(|_| Upstream::Unreachable)?;
+    let req = http
         .post(url)
         .header("x-goog-api-key", key)
         .json(&json!({"contents":[{"parts":[{"text":"Transcribe this audio."},{"inlineData":{"mimeType":"audio/mp3","data":encoded}}]}],"generationConfig":{"maxOutputTokens":16,"temperature":0}}));
-    match call(req, PROBE_TIMEOUT).await {
-        Ok(_) => Ok(()),
-        Err(Upstream::Refused(400 | 404 | 503)) => gemini_key_probe(key).await,
-        Err(e) => Err(e),
-    }
+    call(req, PROBE_TIMEOUT, key).await.map(|_| ())
 }
 
-fn gemini_audio_models() -> [&'static str; 10] {
+fn gemini_audio_models() -> [&'static str; 9] {
     [
         "gemini-3.5-transcribe",
         "gemini-3.8-flash",
@@ -964,11 +1176,10 @@ fn gemini_audio_models() -> [&'static str; 10] {
         "gemini-2.5-flash",
         "gemini-2.5-pro",
         "gemini-2.5-flash-lite",
-        "gemini-2.0-flash",
     ]
 }
 
-fn gemini_chat_models() -> [&'static str; 9] {
+fn gemini_chat_models() -> [&'static str; 8] {
     [
         "gemini-3.8-flash",
         "gemini-3.8-pro",
@@ -978,7 +1189,6 @@ fn gemini_chat_models() -> [&'static str; 9] {
         "gemini-2.5-flash",
         "gemini-2.5-pro",
         "gemini-2.5-flash-lite",
-        "gemini-2.0-flash",
     ]
 }
 
@@ -1011,23 +1221,63 @@ async fn eleven_probe(base: &str, key: &str, model: &str) -> Result<(), Upstream
         .text("timestamps_granularity", "word")
         .text("tag_audio_events", "false")
         .text("diarize", "false");
-    let req = client()
+    let req = no_redirect_client()
         .post(format!("{base}/speech-to-text"))
         .header("xi-api-key", key)
         .multipart(form);
-    call(req, PROBE_TIMEOUT).await.map(|_| ())
+    call(req, PROBE_TIMEOUT, key).await.map(|_| ())
 }
 
-async fn transcribe_probe(base: &str, key: &str, model: &str) -> Result<(), Upstream> {
-    let file = reqwest::multipart::Part::bytes(silent_mp3()).file_name("silence.mp3");
+async fn transcribe_probe(
+    provider: &str,
+    base: &str,
+    key: &str,
+    model: &str,
+) -> Result<(), Upstream> {
+    let file = if provider == "Ollama" {
+        reqwest::multipart::Part::bytes(silent_wav())
+            .file_name("silence.wav")
+            .mime_str("audio/wav")
+            .unwrap()
+    } else {
+        reqwest::multipart::Part::bytes(silent_mp3())
+            .file_name("silence.mp3")
+            .mime_str("audio/mpeg")
+            .unwrap()
+    };
     let form = reqwest::multipart::Form::new()
         .text("model", model.to_owned())
         .part("file", file);
-    let req = client()
-        .post(format!("{base}/audio/transcriptions"))
-        .bearer_auth(key)
-        .multipart(form);
-    call(req, PROBE_TIMEOUT).await.map(|_| ())
+    let req = crate::ai::with_provider_headers(
+        with_bearer_auth(client().post(format!("{base}/audio/transcriptions")), key)
+            .multipart(form),
+        provider,
+        base,
+    );
+    call(req, PROBE_TIMEOUT, key).await.map(|_| ())
+}
+
+/// Half a second of silent 16 kHz mono 16-bit PCM WAV audio.
+fn silent_wav() -> Vec<u8> {
+    let samples: u32 = 8_000;
+    let data_bytes: u32 = samples * 2;
+    let riff_size: u32 = 36 + data_bytes;
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&16_000u32.to_le_bytes()); // sample rate
+    out.extend_from_slice(&32_000u32.to_le_bytes()); // byte rate
+    out.extend_from_slice(&2u16.to_le_bytes()); // block align
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    out.resize(44 + data_bytes as usize, 0);
+    out
 }
 
 /// One second of silent MPEG-1 Layer III audio: 38 frames of 417 bytes (128 kbps, 44.1 kHz).
@@ -1041,8 +1291,11 @@ fn probe_error(failure: Upstream) -> String {
     match failure {
         Upstream::Timeout => "The provider did not answer in time.".into(),
         Upstream::Unreachable => "Connection error.".into(),
-        Upstream::Refused(401 | 403) => "The provider rejected the API key.".into(),
-        Upstream::Refused(code) => format!("The provider answered with HTTP {code}."),
+        Upstream::Refused(401 | 403, _) => "The provider rejected the API key.".into(),
+        Upstream::Refused(code @ (400 | 422), Some(detail)) => {
+            format!("The provider answered with HTTP {code}: {detail}")
+        }
+        Upstream::Refused(code, _) => format!("The provider answered with HTTP {code}."),
     }
 }
 
@@ -1059,12 +1312,12 @@ fn listing_error(failure: Upstream) -> AppError {
             CODE,
             "The provider could not be reached.",
         ),
-        Upstream::Refused(401 | 403) => AppError::new(
+        Upstream::Refused(401 | 403, _) => AppError::new(
             StatusCode::UNAUTHORIZED,
             CODE,
             "The provider rejected the API key.",
         ),
-        Upstream::Refused(_) => AppError::new(
+        Upstream::Refused(_, _) => AppError::new(
             StatusCode::BAD_GATEWAY,
             CODE,
             "The provider returned an error.",
@@ -1078,21 +1331,71 @@ fn preset_for_use(name: &str) -> ApiResult<Option<&'static Preset>> {
     Ok(PRESETS.iter().find(|p| p.name == name))
 }
 
-fn validate_provider_base(name: &str, base: Option<&str>) -> ApiResult<()> {
-    if name != "ElevenLabs" {
+fn is_valid_http_base(raw: &str) -> bool {
+    reqwest::Url::parse(raw.trim()).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.host_str().is_some()
+    })
+}
+
+async fn validate_provider_base(
+    name: &str,
+    raw_given: Option<&str>,
+    effective_base: &str,
+    allow_local: bool,
+) -> ApiResult<()> {
+    let raw_non_empty = raw_given.map(str::trim).filter(|s| !s.is_empty());
+    if name == "Google Gemini" {
+        if let Some(given) = raw_non_empty {
+            let normalized = gemini_base_url(given, allow_local).map_err(|_| {
+                AppError::bad_request("INVALID_INPUT", "Invalid Google Gemini base URL")
+                    .detail("field", "baseUrl")
+            })?;
+            if !allow_local {
+                let parsed = reqwest::Url::parse(&normalized).map_err(|_| {
+                    AppError::bad_request("INVALID_INPUT", "Invalid Google Gemini base URL")
+                        .detail("field", "baseUrl")
+                })?;
+                if parsed
+                    .host_str()
+                    .is_none_or(|h| !h.eq_ignore_ascii_case("generativelanguage.googleapis.com"))
+                {
+                    crate::webhooks::resolve_public_host(&parsed)
+                        .await
+                        .map_err(|_| {
+                            AppError::bad_request(
+                                "INVALID_INPUT",
+                                "Google Gemini base URL must resolve to a public address",
+                            )
+                            .detail("field", "baseUrl")
+                        })?;
+                }
+            }
+        }
         return Ok(());
     }
-    let valid = base
-        .filter(|s| !s.trim().is_empty())
-        .and_then(|s| reqwest::Url::parse(s).ok())
-        .is_some_and(|url| {
-            matches!(url.scheme(), "http" | "https")
-                && url.username().is_empty()
-                && url.password().is_none()
-        });
-    if base.is_some_and(|s| !s.trim().is_empty()) && !valid {
+
+    let requires_explicit_base = crate::ai::preset_named(name)
+        .and_then(|p| p.base_url)
+        .is_none();
+    if requires_explicit_base {
+        if effective_base.trim().is_empty() || !is_valid_http_base(effective_base) {
+            return Err(AppError::bad_request(
+                "INVALID_INPUT",
+                "A valid http or https base URL is required",
+            )
+            .detail("field", "baseUrl"));
+        }
+        return Ok(());
+    }
+
+    if let Some(given) = raw_non_empty
+        && !is_valid_http_base(given)
+    {
         return Err(
-            AppError::bad_request("INVALID_INPUT", "Invalid ElevenLabs base URL")
+            AppError::bad_request("INVALID_INPUT", format!("Invalid {name} base URL"))
                 .detail("field", "baseUrl"),
         );
     }
@@ -1113,10 +1416,7 @@ fn chat_models(listed: Vec<ListedModel>) -> Vec<Value> {
     let mut ids: Vec<String> = listed
         .into_iter()
         .map(|m| m.id)
-        .filter(|id| {
-            let lower = id.to_lowercase();
-            !EXCLUDED_CHAT_MODELS.iter().any(|word| lower.contains(word))
-        })
+        .filter(|id| !is_excluded_chat_model(id))
         .collect();
     ids.sort();
     ids.into_iter()
@@ -1359,7 +1659,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/v1", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
-        let models = live_catalog("Together AI", &base, "test-key", true)
+        let models = live_catalog("Together AI", &base, "test-key", true, true)
             .await
             .unwrap();
         assert_eq!(
@@ -1396,14 +1696,14 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/v1beta", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
-        let chat = live_catalog("Google Gemini", &base, "test-key", true)
+        let chat = live_catalog("Google Gemini", &base, "test-key", true, true)
             .await
             .unwrap();
         assert_eq!(
             chat,
             BTreeMap::from([("gemini-new-flash".into(), "New Flash".into())])
         );
-        let audio = live_catalog("Google Gemini", &base, "test-key", false)
+        let audio = live_catalog("Google Gemini", &base, "test-key", false, true)
             .await
             .unwrap();
         assert_eq!(
@@ -1436,7 +1736,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/v1", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
-        let models = live_catalog("ElevenLabs", &base, "test-key", false)
+        let models = live_catalog("ElevenLabs", &base, "test-key", false, true)
             .await
             .unwrap();
         assert_eq!(
@@ -1461,24 +1761,72 @@ mod tests {
         );
         assert_eq!(
             preset_for_use("Google Gemini").unwrap().unwrap().model,
-            Some("gemini-2.0-flash")
+            Some("gemini-3.5-transcribe")
         );
         assert!(preset_for_use("Gemini").is_ok());
         assert!(preset_for_use("Custom").is_ok());
     }
 
-    #[test]
-    fn elevenlabs_base_url_requires_http_without_credentials() {
-        assert!(validate_provider_base("ElevenLabs", Some("https://localhost:3320/v1")).is_ok());
-        assert!(validate_provider_base("ElevenLabs", Some("file:///tmp/x")).is_err());
+    #[tokio::test]
+    async fn elevenlabs_and_custom_base_urls_require_http_without_credentials() {
         assert!(
-            validate_provider_base("ElevenLabs", Some("https://user:pass@example.com/v1")).is_err()
+            validate_provider_base(
+                "ElevenLabs",
+                Some("https://localhost:3320/v1"),
+                "https://localhost:3320/v1",
+                true
+            )
+            .await
+            .is_ok()
         );
+        assert!(
+            validate_provider_base("ElevenLabs", Some("file:///tmp/x"), "file:///tmp/x", true)
+                .await
+                .is_err()
+        );
+        assert!(
+            validate_provider_base(
+                "ElevenLabs",
+                Some("https://user:pass@example.com/v1"),
+                "https://user:pass@example.com/v1",
+                true
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            validate_provider_base("Custom", None, "", true)
+                .await
+                .is_err()
+        );
+        assert!(
+            validate_provider_base(
+                "Custom",
+                Some("https://proxy.example.com/v1"),
+                "https://proxy.example.com/v1",
+                true
+            )
+            .await
+            .is_ok()
+        );
+        assert!(same_url_origin(
+            "http://127.0.0.1:3299/v1",
+            "http://127.0.0.1:3299/v2"
+        ));
+        assert!(!same_url_origin(
+            "http://127.0.0.1:3299/v1",
+            "https://evil.example/v1"
+        ));
+        assert!(!same_url_origin(
+            "http://127.0.0.1:3299/v1",
+            "http://127.0.0.1:3300/v1"
+        ));
     }
 
     #[test]
-    fn only_opencode_go_is_refused_as_transcriber() {
+    fn chat_only_presets_are_refused_as_transcriber() {
         assert!(!can_transcribe("OpenCode Go"));
+        assert!(!can_transcribe("LM Studio"));
         assert!(can_transcribe("Custom"));
         assert!(can_transcribe("my-own-server"));
     }
@@ -1488,17 +1836,26 @@ mod tests {
         assert!(is_transcription_model("fake-whisper-1"));
         assert!(is_transcription_model("FunAudioLLM/SenseVoiceSmall"));
         assert!(is_transcription_model("scribe_v2"));
+        assert!(is_transcription_model("voxtral-small-2507"));
         assert!(!is_transcription_model("fake-chat-1"));
         assert!(!is_transcription_model("deepseek-v4.1-flash"));
     }
 
     #[test]
-    fn chat_models_drop_excluded_ids_and_sort() {
-        let listed: Listed = serde_json::from_value(json!({
-            "data": [{ "id": "b-chat" }, { "id": "text-embedding-3" }, { "id": "a-chat" }]
+    fn chat_models_drop_excluded_ids_and_accept_bare_arrays() {
+        let wrapped: ListedResponse = serde_json::from_value(json!({
+            "data": [
+                { "id": "b-chat" },
+                { "id": "text-embedding-3" },
+                { "id": "dall-e-3" },
+                { "id": "omni-moderation-latest" },
+                { "id": "whisper-1" },
+                { "id": "gpt-4o-realtime-preview" },
+                { "id": "a-chat" }
+            ]
         }))
         .unwrap();
-        let models = chat_models(listed.data);
+        let models = chat_models(wrapped.into_vec());
         assert_eq!(
             models,
             vec![
@@ -1506,6 +1863,63 @@ mod tests {
                 json!({ "id": "b-chat", "name": "b-chat" })
             ]
         );
+
+        let bare: ListedResponse = serde_json::from_value(json!([
+            { "id": "meta-llama/Llama-3.3-70B-Instruct-Turbo" },
+            { "id": "black-forest-labs/FLUX.1-schnell" },
+            { "id": "openai/whisper-large-v3" }
+        ]))
+        .unwrap();
+        let bare_models = chat_models(bare.into_vec());
+        assert_eq!(
+            bare_models,
+            vec![json!({
+                "id": "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+                "name": "meta-llama/Llama-3.3-70B-Instruct-Turbo"
+            })]
+        );
+    }
+
+    #[test]
+    fn keyless_localhost_is_allowed_only_for_local_presets_in_local_deployments() {
+        assert!(allows_empty_key(
+            "Ollama",
+            "http://localhost:11434/v1",
+            true
+        ));
+        assert!(allows_empty_key(
+            "LM Studio",
+            "http://127.0.0.1:1234/v1",
+            true
+        ));
+        assert!(!allows_empty_key(
+            "Ollama",
+            "http://localhost:11434/v1",
+            false
+        ));
+        assert!(!allows_empty_key(
+            "LM Studio",
+            "http://127.0.0.1:1234/v1",
+            false
+        ));
+        assert!(!allows_empty_key(
+            "Ollama",
+            "https://remote.example.com/v1",
+            true
+        ));
+        assert!(!allows_empty_key(
+            "Custom",
+            "http://127.0.0.1:1234/v1",
+            true
+        ));
+    }
+
+    #[test]
+    fn retired_models_are_removed_from_static_catalogs() {
+        assert!(!gemini_audio_models().contains(&"gemini-2.0-flash"));
+        assert!(!gemini_chat_models().contains(&"gemini-2.0-flash"));
+        assert_eq!(&silent_wav()[..4], b"RIFF");
+        assert_eq!(&silent_wav()[8..12], b"WAVE");
     }
 
     #[test]

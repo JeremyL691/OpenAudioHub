@@ -13,6 +13,8 @@ export interface ChatProviderOption {
     provider: string;
     baseUrl: string | null;
     defaultModel: string | null;
+    enhancementModel?: string | null;
+    isDefaultEnhancement?: boolean;
 }
 
 export interface ModelPickerProps {
@@ -62,7 +64,7 @@ function providerLabels(providers: ChatProviderOption[]): Map<string, string> {
             labels.set(row.id, row.provider);
             continue;
         }
-        const detail = shortModel(row.defaultModel) || hostOf(row.baseUrl) || row.id.slice(-4);
+        const detail = shortModel(row.enhancementModel ?? row.defaultModel) || hostOf(row.baseUrl) || row.id.slice(-4);
         labels.set(row.id, `${row.provider} · ${detail}`);
     }
     return labels;

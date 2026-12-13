@@ -324,7 +324,11 @@ async fn auto_title(state: &AppState, user_id: &str, recording_id: &str, transcr
     )
     .await
     {
-        tracing::error!(recording = recording_id, code = e.code, error = %e.message, "title generation failed");
+        tracing::error!(
+            recording = recording_id,
+            code = e.code,
+            "title generation failed"
+        );
     }
 }
 
