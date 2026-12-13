@@ -245,7 +245,6 @@ createServer((req, res) => {
                 data: [
                     { id: "fake-whisper-1", object: "model" },
                     { id: "fake-chat-1", object: "model" },
-                    { id: "fake-chat-2", object: "model" },
                 ],
             });
         }
