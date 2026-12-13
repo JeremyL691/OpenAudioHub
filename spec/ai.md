@@ -22,7 +22,7 @@ A preset is a built-in definition. A provider whose `provider` name equals a pre
 | `Together AI` | `https://api.together.xyz/v1` | `openai/whisper-large-v3` | yes | yes | |
 | `OpenRouter` | `https://openrouter.ai/api/v1` | `google/gemini-2.5-flash-lite` | yes, through chat completions with the audio attached | yes | Model list is filtered to audio input models. |
 | `SiliconFlow (China)` | `https://api.siliconflow.cn/v1` | `FunAudioLLM/SenseVoiceSmall` | yes | yes | Chat model `Qwen/Qwen2.5-7B-Instruct`. Chat model list available. |
-| `OpenCode Go` | `https://opencode.ai/zen/go/v1` | `deepseek-v4.1-flash` | no | yes | Chat model list available. Every request carries the header `x-opencode-session`, from `OPENCODE_GO_SESSION_ID` or the value `openaudiohub`. |
+| `OpenCode Go` | `https://opencode.ai/inference/go/v1` | `deepseek-v4.1-flash` | no | yes | Chat model list available. Every request carries the header `x-opencode-session`, from `OPENCODE_GO_SESSION_ID` or the value `openaudiohub`. |
 | `LM Studio` | `http://localhost:1234/v1` | none | yes | yes | |
 | `Ollama` | `http://localhost:11434/v1` | none | yes | yes | |
 | `Custom` | none | none | yes | yes | The base URL must be set in practice. |

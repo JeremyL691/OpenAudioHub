@@ -45,13 +45,19 @@ pub async fn transcribe_file(
         gemini_style(state, provider, path, options, timeout, &work).await
     } else if provider.name == "ElevenLabs" {
         eleven_style(provider, path, options, timeout).await
-    } else if provider.preset().is_some_and(|p| p.chat_transcription) {
+    } else if uses_audio_chat(&provider.name, &options.model) {
         chat_style(state, provider, path, options, timeout, &work).await
-    } else if options.model.contains("diarize") && options.diarize {
+    } else if provider.name != "OpenRouter" && options.model.contains("diarize") && options.diarize
+    {
         diarized_style(state, provider, path, options, timeout, &work).await
     } else {
         whisper_style(provider, path, options, timeout, &work, state).await
     }
+}
+
+pub(crate) fn uses_audio_chat(provider: &str, model: &str) -> bool {
+    ai::preset_named(provider).is_some_and(|p| p.chat_transcription)
+        && !ai::is_transcription_model(model)
 }
 
 async fn gemini_style(
@@ -63,7 +69,7 @@ async fn gemini_style(
     work: &Workdir,
 ) -> Result<Transcript, AiError> {
     let size = file_size(path).await?;
-    let (send_path, mime) = if size > GEMINI_MAX_BYTES {
+    let (send_path, mime) = if size.div_ceil(3) * 4 + 4096 > GEMINI_MAX_BYTES {
         let Some(compressed) = gemini_compress(state, path, work).await else {
             return Err(failed("Audio over 20 MB cannot be sent to Google Gemini."));
         };
@@ -131,13 +137,14 @@ async fn gemini_style(
     let mut last_err: Option<AiError> = None;
     for candidate in candidates {
         let endpoint = ai::gemini_endpoint(&provider.base_url, candidate, "generateContent");
-        let res = ai::client()
-            .post(&endpoint)
-            .header("x-goog-api-key", &provider.api_key)
-            .timeout(req_timeout)
-            .json(&body)
-            .send()
-            .await;
+        let res = gemini_audio_request(
+            ai::client()
+                .post(&endpoint)
+                .header("x-goog-api-key", &provider.api_key)
+                .timeout(req_timeout)
+                .json(&body),
+        )
+        .await;
         match res {
             Ok(resp) if resp.status().is_success() => {
                 let value: Value = resp.json().await.map_err(ai::upstream_error)?;
@@ -167,9 +174,7 @@ async fn gemini_style(
             Ok(resp) => {
                 last_err = Some(ai::status_error(resp.status()));
             }
-            Err(e) => {
-                last_err = Some(ai::upstream_error(e));
-            }
+            Err(e) => last_err = Some(e),
         }
     }
     Err(last_err.unwrap_or_else(|| failed("Google Gemini transcription failed.")))
@@ -234,21 +239,40 @@ async fn gemini_interactions(
         })
     };
 
-    let res = ai::client()
-        .post("https://generativelanguage.googleapis.com/v1beta/interactions")
-        .header("x-goog-api-key", &provider.api_key)
-        .header("Api-Revision", "2026-05-20")
-        .timeout(timeout)
-        .json(&body)
-        .send()
-        .await
-        .map_err(ai::upstream_error)?;
+    let res = gemini_audio_request(
+        ai::client()
+            .post(ai::gemini_interactions_endpoint(&provider.base_url))
+            .header("x-goog-api-key", &provider.api_key)
+            .header("Api-Revision", "2026-05-20")
+            .timeout(timeout)
+            .json(&body),
+    )
+    .await?;
 
     if res.status().is_success() {
         let value: Value = res.json().await.map_err(ai::upstream_error)?;
         return parse_gemini_interaction(&value, options);
     }
     Err(ai::status_error(res.status()))
+}
+
+async fn gemini_audio_request(
+    request: reqwest::RequestBuilder,
+) -> Result<reqwest::Response, AiError> {
+    let request = request.build().map_err(ai::upstream_error)?;
+    if request
+        .body()
+        .and_then(reqwest::Body::as_bytes)
+        .is_some_and(|bytes| bytes.len() as u64 > GEMINI_MAX_BYTES)
+    {
+        return Err(failed(
+            "The encoded Gemini audio request exceeds the inline size limit.",
+        ));
+    }
+    ai::client()
+        .execute(request)
+        .await
+        .map_err(ai::upstream_error)
 }
 
 fn parse_gemini_interaction(value: &Value, options: &Options) -> Result<Transcript, AiError> {
@@ -426,6 +450,7 @@ async fn eleven_style(
         }
         let value: Value = serde_json::from_slice(&raw)
             .map_err(|_| failed("ElevenLabs returned an unreadable reply."))?;
+        required_text(&value)?;
         let (text, segments) = eleven_transcript(&value, options.diarize);
         if text.trim().is_empty() {
             return Err(AiError {
@@ -578,18 +603,8 @@ async fn whisper_style(
     state: &AppState,
 ) -> Result<Transcript, AiError> {
     let (upload, mime) = upload_copy(state, path, work).await?;
-    let format = if options.model.starts_with("gpt-4o") {
-        "json"
-    } else {
-        "verbose_json"
-    };
-    let mut fields = vec![
-        ("model", options.model.clone()),
-        ("response_format", format.to_owned()),
-    ];
-    if let Some(language) = &options.language {
-        fields.push(("language", language.clone()));
-    }
+    let (fields, verbose) =
+        multipart_fields(&provider.name, &options.model, options.language.as_deref());
     let name = upload_name(&options.filename, &upload);
     let reply = post_form(
         provider,
@@ -598,7 +613,39 @@ async fn whisper_style(
         timeout,
     )
     .await?;
-    Ok(whisper_transcript(&reply, format == "verbose_json"))
+    required_text(&reply)?;
+    Ok(whisper_transcript(&reply, verbose))
+}
+
+pub(crate) fn multipart_fields(
+    provider: &str,
+    model: &str,
+    language: Option<&str>,
+) -> (Vec<(&'static str, String)>, bool) {
+    let mut fields = vec![("model", model.to_owned())];
+    if provider == "SiliconFlow (China)" {
+        return (fields, false);
+    }
+    let model_id = model.rsplit('/').next().unwrap_or(model);
+    let verbose = !model_id.starts_with("gpt-4o")
+        && model_id != "gpt-transcribe"
+        && (provider != "OpenRouter" || model.starts_with("openai/"));
+    fields.push((
+        "response_format",
+        if verbose { "verbose_json" } else { "json" }.to_owned(),
+    ));
+    if let Some(language) = language {
+        fields.push(("language", language.to_owned()));
+    }
+    (fields, verbose)
+}
+
+pub(crate) fn required_text(reply: &Value) -> Result<&str, AiError> {
+    reply["text"].as_str().ok_or_else(|| AiError {
+        code: "AI_MALFORMED_RESPONSE",
+        message: "The provider response did not contain transcript text.".to_owned(),
+        retryable: false,
+    })
 }
 
 /// Reads a whisper style answer. Timings come from `segments`, which only verbose_json carries.
@@ -635,7 +682,7 @@ async fn upload_copy(
         if !to_opus(state, path, &out, kbps).await {
             return Err(failed("Could not re-encode the audio for upload."));
         }
-        if file_size(&out).await? <= MAX_UPLOAD_BYTES {
+        if file_size(&out).await? <= limit {
             return Ok((out, "audio/ogg"));
         }
         if kbps <= MIN_BITRATE_KBPS {
@@ -763,18 +810,7 @@ async fn chat_style(
     let bytes = tokio::fs::read(&audio)
         .await
         .map_err(|_| failed("Could not read the audio file."))?;
-    let mut prompt =
-        String::from("Transcribe the attached audio verbatim. Output only the transcript text.");
-    if let Some(language) = &options.language {
-        prompt.push_str(&format!(" The audio language is {language}."));
-    }
-    let messages = json!([{
-        "role": "user",
-        "content": [
-            { "type": "text", "text": prompt },
-            { "type": "input_audio", "input_audio": { "data": base64(&bytes), "format": format } }
-        ]
-    }]);
+    let messages = audio_chat_messages(&bytes, &format, options.language.as_deref());
     let mut chat_provider = provider.clone();
     chat_provider.model = Some(options.model.clone());
     chat_provider.enhancement_model = Some(options.model.clone());
@@ -793,6 +829,21 @@ async fn chat_style(
         language: options.language.clone(),
         segments: Vec::new(),
     })
+}
+
+pub(crate) fn audio_chat_messages(bytes: &[u8], format: &str, language: Option<&str>) -> Value {
+    let mut prompt =
+        String::from("Transcribe the attached audio verbatim. Output only the transcript text.");
+    if let Some(language) = language {
+        prompt.push_str(&format!(" The audio language is {language}."));
+    }
+    json!([{
+        "role": "user",
+        "content": [
+            { "type": "text", "text": prompt },
+            { "type": "input_audio", "input_audio": { "data": base64(bytes), "format": format } }
+        ]
+    }])
 }
 
 async fn post_form(
@@ -888,7 +939,7 @@ async fn gemini_compress(state: &AppState, src: &Path, work: &Workdir) -> Option
             return None;
         }
         let size = file_size(&out).await.ok()?;
-        if size > 0 && size <= GEMINI_MAX_BYTES {
+        if size > 0 && size.div_ceil(3) * 4 + 4096 <= GEMINI_MAX_BYTES {
             return Some(out);
         }
         if kbps <= MIN_BITRATE_KBPS {

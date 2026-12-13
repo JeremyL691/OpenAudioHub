@@ -611,7 +611,7 @@ async fn probe(
         if provider == "ElevenLabs" {
             eleven_probe(&base, &key, &model).await
         } else {
-            transcribe_probe(&base, &key, &model).await
+            transcribe_probe(&provider, &base, &key, &model).await
         }
     } else {
         chat_probe(&provider, &base, &key, &model).await
@@ -651,15 +651,10 @@ async fn models(
         return Ok(Json(json!({"models": models})));
     }
     if provider == "ElevenLabs" && !chat {
-        let models = [
-            "scribe_v2",
-            "scribe_v2_realtime",
-            "scribe_v2_medical",
-            "scribe_v1",
-        ]
-        .into_iter()
-        .map(|id| json!({"id":id,"name":id}))
-        .collect::<Vec<_>>();
+        let models = ["scribe_v2", "scribe_v2_medical", "scribe_v1"]
+            .into_iter()
+            .map(|id| json!({"id":id,"name":id}))
+            .collect::<Vec<_>>();
         return Ok(Json(json!({"models":models})));
     }
     // Anything other than chat is audio, as the spec says.
@@ -822,7 +817,7 @@ async fn live_catalog(
         let listed: Vec<ElevenModel> =
             catalog_reply(client.get(&url).header("xi-api-key", key)).await?;
         for model in listed {
-            if is_transcription_model(&model.model_id) {
+            if is_transcription_model(&model.model_id) && !model.model_id.ends_with("_realtime") {
                 add(model.model_id, model.name);
             }
         }
@@ -843,6 +838,20 @@ async fn live_catalog(
             };
             if eligible {
                 add(model.id, model.name);
+            }
+        }
+        if provider == "OpenRouter" && !chat {
+            let request = client
+                .get(format!("{base}/audio/transcriptions/models"))
+                .bearer_auth(key);
+            if let Ok(Catalog::Wrapped { data } | Catalog::Array(data)) =
+                catalog_reply(request).await
+            {
+                for model in data {
+                    if !crate::transcribe::engine::uses_audio_chat(provider, &model.id) {
+                        add(model.id, model.name);
+                    }
+                }
             }
         }
     }
@@ -881,6 +890,7 @@ enum Upstream {
     Timeout,
     Unreachable,
     Refused(u16),
+    Malformed,
 }
 
 async fn call(
@@ -902,17 +912,22 @@ async fn call(
 }
 
 async fn chat_probe(provider: &str, base: &str, key: &str, model: &str) -> Result<(), Upstream> {
-    let body = json!({
-        "model": model,
-        "messages": [{ "role": "user", "content": "Reply with OK." }],
-        "max_tokens": 16,
-    });
+    let messages = json!([{ "role": "user", "content": "Reply with OK." }]);
+    let body = crate::ai::chat_body(model, &messages, 0.0, 256, None, false);
     let req = client()
         .post(format!("{base}/chat/completions"))
         .bearer_auth(key)
         .json(&body);
     let req = crate::ai::with_provider_headers(req, provider, base);
-    call(req, PROBE_TIMEOUT).await.map(|_| ())
+    let reply: Value = call(req, PROBE_TIMEOUT)
+        .await?
+        .json()
+        .await
+        .map_err(|_| Upstream::Malformed)?;
+    reply["choices"][0]["message"]["content"]
+        .as_str()
+        .map(|_| ())
+        .ok_or(Upstream::Malformed)
 }
 
 async fn gemini_key_probe(key: &str) -> Result<(), Upstream> {
@@ -1018,16 +1033,50 @@ async fn eleven_probe(base: &str, key: &str, model: &str) -> Result<(), Upstream
     call(req, PROBE_TIMEOUT).await.map(|_| ())
 }
 
-async fn transcribe_probe(base: &str, key: &str, model: &str) -> Result<(), Upstream> {
+async fn transcribe_probe(
+    provider: &str,
+    base: &str,
+    key: &str,
+    model: &str,
+) -> Result<(), Upstream> {
+    use crate::transcribe::engine::{multipart_fields, required_text, uses_audio_chat};
+    if uses_audio_chat(provider, model) {
+        let messages = crate::transcribe::engine::audio_chat_messages(&silent_mp3(), "mp3", None);
+        let body = crate::ai::chat_body(model, &messages, 0.0, 256, None, false);
+        let reply: Value = call(
+            client()
+                .post(format!("{base}/chat/completions"))
+                .bearer_auth(key)
+                .json(&body),
+            PROBE_TIMEOUT,
+        )
+        .await?
+        .json()
+        .await
+        .map_err(|_| Upstream::Malformed)?;
+        return reply["choices"][0]["message"]["content"]
+            .as_str()
+            .map(|_| ())
+            .ok_or(Upstream::Malformed);
+    }
     let file = reqwest::multipart::Part::bytes(silent_mp3()).file_name("silence.mp3");
-    let form = reqwest::multipart::Form::new()
-        .text("model", model.to_owned())
-        .part("file", file);
+    let (fields, _) = multipart_fields(provider, model, None);
+    let form = fields.into_iter().fold(
+        reqwest::multipart::Form::new().part("file", file),
+        |form, (name, value)| form.text(name, value),
+    );
     let req = client()
         .post(format!("{base}/audio/transcriptions"))
         .bearer_auth(key)
         .multipart(form);
-    call(req, PROBE_TIMEOUT).await.map(|_| ())
+    let response: Value = call(req, PROBE_TIMEOUT)
+        .await?
+        .json()
+        .await
+        .map_err(|_| Upstream::Malformed)?;
+    required_text(&response)
+        .map(|_| ())
+        .map_err(|_| Upstream::Malformed)
 }
 
 /// One second of silent MPEG-1 Layer III audio: 38 frames of 417 bytes (128 kbps, 44.1 kHz).
@@ -1041,6 +1090,7 @@ fn probe_error(failure: Upstream) -> String {
     match failure {
         Upstream::Timeout => "The provider did not answer in time.".into(),
         Upstream::Unreachable => "Connection error.".into(),
+        Upstream::Malformed => "The provider returned an unexpected response.".into(),
         Upstream::Refused(401 | 403) => "The provider rejected the API key.".into(),
         Upstream::Refused(code) => format!("The provider answered with HTTP {code}."),
     }
@@ -1049,6 +1099,7 @@ fn probe_error(failure: Upstream) -> String {
 fn listing_error(failure: Upstream) -> AppError {
     const CODE: &str = "AI_PROVIDER_API_ERROR";
     match failure {
+        Upstream::Malformed => unreadable_catalog(),
         Upstream::Timeout => AppError::new(
             StatusCode::GATEWAY_TIMEOUT,
             CODE,

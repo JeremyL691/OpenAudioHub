@@ -89,8 +89,9 @@ export const PRESETS: Preset[] = [
     {
         name: "OpenAI",
         baseUrl: "https://api.openai.com/v1",
-        model: "gpt-4o-transcribe",
+        model: "gpt-transcribe",
         models: [
+            "gpt-transcribe",
             "gpt-4o-transcribe",
             "gpt-4o-mini-transcribe",
             "gpt-4o-transcribe-diarize",
@@ -114,7 +115,7 @@ export const PRESETS: Preset[] = [
         name: "ElevenLabs",
         baseUrl: "https://api.elevenlabs.io/v1",
         model: "scribe_v2",
-        models: ["scribe_v2", "scribe_v2_realtime", "scribe_v2_medical", "scribe_v1"],
+        models: ["scribe_v2", "scribe_v2_medical", "scribe_v1"],
         keyPlaceholder: "sk_...",
         canTranscribe: true,
         canEnhance: false,
@@ -212,7 +213,7 @@ export const PRESETS: Preset[] = [
     },
     {
         name: "OpenCode Go",
-        baseUrl: "https://opencode.ai/zen/go/v1",
+        baseUrl: "https://opencode.ai/inference/go/v1",
         model: "deepseek-v4.1-flash",
         enhancementModel: "deepseek-v4.1-flash",
         enhancementModels: ["deepseek-v4.1-flash"],

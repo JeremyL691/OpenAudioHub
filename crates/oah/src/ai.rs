@@ -75,6 +75,11 @@ pub fn gemini_endpoint(base_url: &str, model: &str, action: &str) -> String {
     format!("{base}/models/{safe_model}:{action}")
 }
 
+pub(crate) fn gemini_interactions_endpoint(base_url: &str) -> String {
+    let base = gemini_base(base_url).unwrap_or_else(|| GEMINI_BASE.to_owned());
+    format!("{base}/interactions")
+}
+
 pub struct Preset {
     pub name: &'static str,
     pub base_url: Option<&'static str>,
@@ -166,7 +171,7 @@ pub const PRESETS: &[Preset] = &[
         lists_chat: true,
         ..preset(
             "OpenCode Go",
-            Some("https://opencode.ai/zen/go/v1"),
+            Some("https://opencode.ai/inference/go/v1"),
             Some("deepseek-v4.1-flash"),
         )
     },
@@ -218,7 +223,10 @@ pub fn with_provider_headers(
     name: &str,
     base_url: &str,
 ) -> reqwest::RequestBuilder {
-    if name == "OpenCode Go" || base_url.contains("opencode.ai/zen/go") {
+    if name == "OpenCode Go"
+        || base_url.contains("opencode.ai/zen/go")
+        || base_url.contains("opencode.ai/inference/go")
+    {
         req.header("x-opencode-session", opencode_session())
     } else {
         req
@@ -495,6 +503,60 @@ pub struct ChatOptions {
     pub timeout: Duration,
 }
 
+struct ChatParameters {
+    completion_tokens: &'static str,
+    supports_reasoning: bool,
+    supports_temperature: bool,
+}
+
+fn chat_parameters(model: &str, effort: Option<&str>) -> ChatParameters {
+    let model = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    let gpt5 = model.starts_with("gpt-5");
+    let o_series = ["o1", "o3", "o4"]
+        .iter()
+        .any(|prefix| model.starts_with(prefix));
+    let modern_gpt5 = ["gpt-5.1", "gpt-5.2"]
+        .iter()
+        .any(|prefix| model.starts_with(prefix));
+    let reasoning = gpt5 || o_series;
+    ChatParameters {
+        completion_tokens: if reasoning {
+            "max_completion_tokens"
+        } else {
+            "max_tokens"
+        },
+        supports_reasoning: reasoning,
+        supports_temperature: !reasoning || (modern_gpt5 && matches!(effort, None | Some("none"))),
+    }
+}
+
+pub(crate) fn chat_body(
+    model: &str,
+    messages: &Value,
+    temperature: f64,
+    budget: u32,
+    effort: Option<&str>,
+    stream: bool,
+) -> Value {
+    let parameters = chat_parameters(model, effort);
+    let mut body = json!({"model": model, "messages": messages});
+    body[parameters.completion_tokens] = budget.into();
+    if parameters.supports_temperature {
+        body["temperature"] = temperature.into();
+    }
+    if let Some(effort) = effort {
+        body["reasoning_effort"] = effort.into();
+    }
+    if stream {
+        body["stream"] = true.into();
+    }
+    body
+}
+
 /// Sends one chat completion and returns the trimmed reply text.
 /// A reasoning model that spends the whole budget thinking gets one retry with low effort.
 pub async fn chat(
@@ -506,20 +568,27 @@ pub async fn chat(
     if provider.name == "Google Gemini" {
         return gemini_chat(provider, &model, messages, options).await;
     }
-    let budget_key = if ["gpt-5", "o1", "o3", "o4"]
-        .iter()
-        .any(|p| model.to_lowercase().starts_with(p))
-    {
-        "max_completion_tokens"
-    } else {
-        "max_tokens"
-    };
-    let mut body =
-        json!({ "model": model, "messages": messages, "temperature": options.temperature });
-    body[budget_key] = options.budget.into();
+    let body = chat_body(
+        &model,
+        &messages,
+        options.temperature,
+        options.budget,
+        None,
+        false,
+    );
     let first = chat_once(provider, &body, options.timeout).await?;
-    if first.text.is_empty() && first.finish_reason.as_deref() == Some("length") {
-        body["reasoning_effort"] = "low".into();
+    if first.text.is_empty()
+        && first.finish_reason.as_deref() == Some("length")
+        && chat_parameters(&model, None).supports_reasoning
+    {
+        let body = chat_body(
+            &model,
+            &messages,
+            options.temperature,
+            options.budget,
+            Some("low"),
+            false,
+        );
         if let Ok(retry) = chat_once(provider, &body, options.timeout).await
             && !retry.text.is_empty()
         {
@@ -634,7 +703,7 @@ async fn gemini_chat(
         "input": prompt_lines.join("\n\n"),
     });
     let res = client()
-        .post("https://generativelanguage.googleapis.com/v1beta/interactions")
+        .post(gemini_interactions_endpoint(&provider.base_url))
         .header("x-goog-api-key", &provider.api_key)
         .header("Api-Revision", "2026-05-20")
         .timeout(options.timeout)
@@ -744,6 +813,20 @@ mod tests {
             ),
             "https://my-proxy.example.com/custom/v1beta/models/gemini-2.5-flash:streamGenerateContent"
         );
+    }
+
+    #[test]
+    fn chat_parameters_follow_model_and_effort() {
+        let messages = json!([]);
+        let older = chat_body("openai/gpt-5-mini", &messages, 0.5, 100, None, false);
+        assert_eq!(older["max_completion_tokens"], 100);
+        assert!(older.get("temperature").is_none());
+        let thinking = chat_body("gpt-5.2", &messages, 0.5, 100, Some("high"), true);
+        assert!(thinking.get("temperature").is_none());
+        assert_eq!(thinking["reasoning_effort"], "high");
+        assert_eq!(thinking["stream"], true);
+        let sampling = chat_body("gpt-5.2", &messages, 0.5, 100, Some("none"), false);
+        assert_eq!(sampling["temperature"], 0.5);
     }
 
     #[test]

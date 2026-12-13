@@ -11,7 +11,7 @@ use futures_util::StreamExt;
 use reqwest::header;
 use serde_json::{Value, json};
 
-use crate::ai::{Provider, client, status_error, with_provider_headers};
+use crate::ai::{Provider, chat_body, client, status_error, with_provider_headers};
 use crate::chat::capabilities::Effort;
 
 /// The bounds one call works within.
@@ -200,10 +200,10 @@ pub fn parse_gemini_chunk(data: &str) -> Option<ChunkData> {
         .get("finishReason")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let parts = candidate.get("content")?.get("parts")?.as_array()?;
+    let parts = candidate["content"]["parts"].as_array();
     let mut content = String::new();
     let mut reasoning = String::new();
-    for part in parts {
+    for part in parts.into_iter().flatten() {
         if let Some(text) = part.get("text").and_then(Value::as_str) {
             if part.get("thought").and_then(Value::as_bool) == Some(true) {
                 reasoning.push_str(text);
@@ -256,6 +256,22 @@ impl StreamError {
             message: "The provider returned an empty answer.".to_owned(),
         }
     }
+
+    fn incomplete() -> Self {
+        Self {
+            code: "AI_INCOMPLETE_RESPONSE",
+            message: "The provider did not finish the answer.".to_owned(),
+        }
+    }
+}
+
+fn check_upstream_error(data: &str) -> Result<(), StreamError> {
+    if let Ok(value) = serde_json::from_str::<Value>(data)
+        && (!value["error"].is_null() || value["choices"][0]["finish_reason"] == "error")
+    {
+        return Err(StreamError::incomplete());
+    }
+    Ok(())
 }
 
 /// What one call produced.
@@ -318,24 +334,14 @@ async fn openai(
 ) -> Result<Completion, StreamError> {
     let model = provider.chat_model();
     let (effort, budget) = openai_body_flags(effort, budget);
-    let budget_key = if ["gpt-5", "o1", "o3", "o4"]
-        .iter()
-        .any(|p| model.to_lowercase().starts_with(p))
-    {
-        "max_completion_tokens"
-    } else {
-        "max_tokens"
-    };
-    let mut body = json!({
-        "model": model,
-        "messages": messages,
-        "temperature": temperature,
-        "stream": true,
-    });
-    body[budget_key] = budget.into();
-    if let Some(effort) = effort {
-        body["reasoning_effort"] = effort.into();
-    }
+    let body = chat_body(
+        &model,
+        messages,
+        temperature,
+        budget,
+        effort.as_deref(),
+        true,
+    );
     let req = client()
         .post(format!("{}/chat/completions", provider.base_url))
         .bearer_auth(&provider.api_key);
@@ -437,6 +443,7 @@ async fn read_response(
             return Err(StreamError::limit(LimitError::Response));
         }
         let text = String::from_utf8_lossy(&bytes);
+        check_upstream_error(&text)?;
         if let Some(chunk) = parse_chunk(&text) {
             if let Some(content) = chunk.content {
                 on_text(&content);
@@ -456,12 +463,21 @@ async fn read_response(
     let mut text = String::new();
     let mut saw_reasoning = false;
     let mut last_finish_reason = None;
+    let mut saw_done = false;
     let mut stream = response.bytes_stream();
 
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| StreamError::from_ai(crate::ai::upstream_error(e)))?;
-        let events = parser.push(&chunk).map_err(StreamError::limit)?;
+    loop {
+        let chunk = stream.next().await;
+        let at_eof = chunk.is_none();
+        let events = match chunk {
+            Some(Ok(bytes)) => parser.push(&bytes),
+            Some(Err(e)) => return Err(StreamError::from_ai(crate::ai::upstream_error(e))),
+            None => parser.finish(),
+        }
+        .map_err(StreamError::limit)?;
         for event in events {
+            check_upstream_error(&event.data)?;
+            saw_done |= event.data == "[DONE]";
             if let Some(chunk_data) = parse_chunk(&event.data) {
                 if chunk_data.reasoning.is_some() {
                     saw_reasoning = true;
@@ -479,26 +495,8 @@ async fn read_response(
                 }
             }
         }
-    }
-
-    // Flush any leftover event at EOF
-    let final_events = parser.finish().map_err(StreamError::limit)?;
-    for event in final_events {
-        if let Some(chunk_data) = parse_chunk(&event.data) {
-            if chunk_data.reasoning.is_some() {
-                saw_reasoning = true;
-                on_thinking();
-            }
-            if let Some(ref fr) = chunk_data.finish_reason {
-                last_finish_reason = Some(fr.clone());
-            }
-            if let Some(piece) = chunk_data.content {
-                on_text(&piece);
-                text.push_str(&piece);
-                if text.chars().count() > limits.answer_chars {
-                    return Err(StreamError::limit(LimitError::Answer));
-                }
-            }
+        if at_eof {
+            break;
         }
     }
 
@@ -511,5 +509,50 @@ async fn read_response(
         }
         return Err(StreamError::empty());
     }
-    Ok(Completion { text })
+    match last_finish_reason.as_deref() {
+        Some("stop" | "STOP") => Ok(Completion { text }),
+        None if saw_done => Ok(Completion { text }),
+        _ => Err(StreamError::incomplete()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{Router, response::IntoResponse, routing::get};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_stream_error_after_tokens_is_not_a_success() {
+        let app = Router::new().route(
+            "/",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Partial\"}}]}\n\n",
+                        "data: {\"error\":{\"code\":502}}\n\n",
+                    ),
+                )
+                    .into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let response = client().get(format!("http://{addr}")).send().await.unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let received = seen.clone();
+        let result = read_response(
+            response,
+            Limits::default(),
+            parse_openai_chunk,
+            move |piece| received.lock().unwrap().push_str(piece),
+            || {},
+        )
+        .await;
+        assert_eq!(seen.lock().unwrap().as_str(), "Partial");
+        assert!(matches!(result, Err(e) if e.code == "AI_INCOMPLETE_RESPONSE"));
+        server.abort();
+    }
 }

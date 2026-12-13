@@ -32,14 +32,14 @@ You can turn on **Use for transcription** for only one provider at a time. The s
 
 | Provider | Base address | Default transcription model | Transcription | Summaries |
 |---|---|---|---|---|
-| OpenAI | `https://api.openai.com/v1` | `whisper-1` | Yes | Yes |
-| Google Gemini | `https://generativelanguage.googleapis.com/v1beta` | `gemini-2.0-flash` | Yes. Audio over 20 MB is automatically compressed with Opus. Base URL override supported. | Yes |
+| OpenAI | `https://api.openai.com/v1` | `whisper-1` (server fallback); `gpt-transcribe` (new settings preset) | Yes | Yes |
+| Google Gemini | `https://generativelanguage.googleapis.com/v1beta` | `gemini-2.0-flash` | Yes. Audio that would exceed the inline request budget is compressed with Opus. Base URL override supported. | Yes |
 | ElevenLabs | `https://api.elevenlabs.io/v1` | `scribe_v2` | Yes. Audio up to 128 MB. Speaker labels are supported. | No |
 | Groq | `https://api.groq.com/openai/v1` | `whisper-large-v3-turbo` | Yes | Yes |
 | Together AI | `https://api.together.xyz/v1` | `openai/whisper-large-v3` | Yes | Yes |
-| OpenRouter | `https://openrouter.ai/api/v1` | `google/gemini-2.5-flash-lite` | Yes. Sends the audio in a chat request. | Yes |
+| OpenRouter | `https://openrouter.ai/api/v1` | `google/gemini-2.5-flash-lite` | Yes. Recognized dedicated speech-to-text models use the STT endpoint; other audio models use chat. | Yes |
 | SiliconFlow (China) | `https://api.siliconflow.cn/v1` | `FunAudioLLM/SenseVoiceSmall` | Yes | Yes |
-| OpenCode Go | `https://opencode.ai/zen/go/v1` | none | No | Yes |
+| OpenCode Go | `https://opencode.ai/inference/go/v1` | none | No | Yes |
 | LM Studio | `http://localhost:1234/v1` | none | Yes | Yes |
 | Ollama | `http://localhost:11434/v1` | none | Yes | Yes |
 | Custom | none | none | Yes | Yes |

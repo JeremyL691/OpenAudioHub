@@ -78,7 +78,7 @@ Each provider has one transcription style. The style comes from the provider nam
 | Provider name | Style | Default base URL |
 | --- | --- | --- |
 | `OpenAI`, `Groq`, `Together AI`, `SiliconFlow (China)`, `LM Studio`, `Ollama`, `Custom` | whisper | preset URL, or the stored base URL |
-| `OpenRouter` | chat | preset URL |
+| `OpenRouter` | dedicated STT for recognized transcription models, chat otherwise | preset URL |
 | `Google Gemini` | gemini | `https://generativelanguage.googleapis.com/v1beta`, or custom base URL |
 | `ElevenLabs` | elevenlabs | `https://api.elevenlabs.io/v1` |
 
@@ -97,7 +97,7 @@ Request, sent to `{baseUrl}/audio/transcriptions` as `multipart/form-data`, with
 
 - `file`: the recording audio. The filename is the recording title with an extension that matches the detected format (mp3, wav, m4a, and so on). The content type matches that format.
 - `model`: the model chosen above.
-- `response_format`: `json` when the model name starts with `gpt-4o`, `verbose_json` otherwise.
+- `response_format`: `json` for OpenAI GPT transcription models, `verbose_json` for Whisper-style models. SiliconFlow sends only model and file. OpenRouter's dedicated STT route defaults to JSON for models not hosted by OpenAI.
 - `language`: only when a language hint is set.
 
 Response parsing:

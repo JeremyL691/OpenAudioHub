@@ -1,7 +1,7 @@
 //! Transcription runs (spec/transcription.md) and automatic transcription of new recordings (spec/workers.md).
 
 mod diarize;
-mod engine;
+pub(crate) mod engine;
 
 pub use engine::transcribe_file;
 
