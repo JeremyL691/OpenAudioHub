@@ -8,6 +8,8 @@ use crate::transcribe::{Segment, Transcript};
 const SAMPLE_RATE: f64 = 16_000.0;
 /// Overshoot past the chunk end that is still accepted (50 ms).
 const GUARD_SECONDS: f64 = 0.050;
+const OVERLAP_TOLERANCE_MS: i64 = 50;
+const BOUNDARY_WORDS: usize = 8;
 
 /// A chunk's stored provider answer.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -41,6 +43,27 @@ struct Item {
     speaker: Option<String>,
     chunk_index: usize,
     correction: Option<(i64, i64)>,
+    start_trimmed: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Overlap {
+    start_ms: i64,
+    end_ms: i64,
+}
+
+impl Overlap {
+    fn between(left: &ChunkIn, right: &ChunkIn) -> Option<Self> {
+        let start_ms =
+            ms_round(left.start_sample.max(right.start_sample) as f64 / SAMPLE_RATE * 1000.0);
+        let end_ms = ms_round(left.end_sample.min(right.end_sample) as f64 / SAMPLE_RATE * 1000.0);
+        (start_ms < end_ms).then_some(Self { start_ms, end_ms })
+    }
+
+    fn touches(self, item: &Item) -> bool {
+        item.start_ms < self.end_ms + OVERLAP_TOLERANCE_MS
+            && item.end_ms > self.start_ms - OVERLAP_TOLERANCE_MS
+    }
 }
 
 /// Round half to even, for millisecond values.
@@ -95,6 +118,7 @@ fn chunk_items(chunk: &ChunkIn) -> Option<Vec<Item>> {
             speaker: seg.speaker.clone(),
             chunk_index: chunk.index,
             correction,
+            start_trimmed: false,
         });
     }
     Some(items)
@@ -119,49 +143,31 @@ pub fn merge(chunks: &[ChunkIn]) -> Merged {
     for (index, chunk) in chunks.iter().enumerate() {
         let found = chunk_items(chunk);
         let mut text = chunk.result.text.trim();
-        let mut timed_trim = 0;
-        if index > 0 && chunk.start_sample < chunks[index - 1].end_sample {
-            let previous = chunks[index - 1].result.text.trim();
-            match (&previous_boundary, &found) {
-                (Some(left), Some(right)) => {
-                    timed_trim = matching_timed_boundary(left, right, previous, text);
-                    text = drop_prefix_words(text, timed_trim);
-                }
-                _ => text = trim_duplicate_prefix(previous, text, 2, 8),
-            }
-        }
+        let overlap = index
+            .checked_sub(1)
+            .and_then(|index| Overlap::between(&chunks[index], chunk));
+        let trim = overlap.map_or(0, |window| {
+            matching_boundary(
+                previous_boundary.as_deref(),
+                found.as_deref(),
+                chunks[index - 1].result.text.trim(),
+                text,
+                window,
+            )
+        });
+        text = drop_prefix_words(text, trim);
         if !text.is_empty() {
             pieces.push(text);
         }
         previous_boundary = found
             .as_ref()
-            .map(|items| items[items.len().saturating_sub(8)..].to_vec());
+            .map(|items| items[items.len().saturating_sub(BOUNDARY_WORDS)..].to_vec());
         match found {
             Some(found) => {
-                let chunk_start_ms = ms_round(chunk.start_sample as f64 / SAMPLE_RATE * 1000.0);
-                for mut item in found {
-                    if timed_trim > 0 {
-                        let words = item.text.split_whitespace().count();
-                        if words <= timed_trim {
-                            timed_trim -= words;
-                            continue;
-                        }
-                        item.text = drop_prefix_words(&item.text, timed_trim).to_owned();
-                        timed_trim = 0;
-                    }
-                    let duplicated = items
-                        .iter()
-                        .rev()
-                        .take_while(|old| old.end_ms > chunk_start_ms)
-                        .any(|old| {
-                            old.chunk_index != item.chunk_index
-                                && old.start_ms < item.end_ms
-                                && item.start_ms < old.end_ms
-                                && old.text.trim().eq_ignore_ascii_case(item.text.trim())
-                        });
-                    if !duplicated {
-                        items.push(item);
-                    }
+                if let Some(window) = overlap.filter(|_| trim > 0) {
+                    items.extend(trim_timed_prefix(found, trim, window));
+                } else {
+                    items.extend(found);
                 }
             }
             None => gaps.push(json!({
@@ -189,7 +195,9 @@ pub fn merge(chunks: &[ChunkIn]) -> Merged {
     }
     items.sort_by_key(|i| (i.start_ms, i.end_ms));
 
-    let normalized = items.iter().any(|i| i.correction.is_some());
+    let normalized = items
+        .iter()
+        .any(|i| i.correction.is_some() || i.start_trimmed);
     let timestamp_source = if items.is_empty() {
         None
     } else if needs_alignment {
@@ -202,7 +210,7 @@ pub fn merge(chunks: &[ChunkIn]) -> Merged {
     let mut timeline: Vec<_> = items
         .iter()
         .map(|i| {
-            let source = if i.correction.is_some() {
+            let source = if i.correction.is_some() || i.start_trimmed {
                 "normalized"
             } else {
                 "native"
@@ -252,54 +260,102 @@ pub fn merge(chunks: &[ChunkIn]) -> Merged {
     }
 }
 
-fn timed_words(item: &Item, reverse: bool) -> impl Iterator<Item = (&str, i64, i64)> {
-    let mut words = item.text.split_whitespace();
-    let count = words.clone().count() as i64;
-    let duration = item.end_ms - item.start_ms;
-    // Within a segment, estimate word intervals only for matching; emitted timestamps
-    // remain the provider's segment bounds.
-    let time = move |index: i64| item.start_ms + duration * index / count;
-    (0..count).map(move |index| {
-        let (word, index) = if reverse {
-            (words.next_back().unwrap(), count - index - 1)
-        } else {
-            (words.next().unwrap(), index)
-        };
-        (word, time(index), time(index + 1))
+fn trim_timed_prefix(
+    items: Vec<Item>,
+    mut count: usize,
+    overlap: Overlap,
+) -> impl Iterator<Item = Item> {
+    items.into_iter().filter_map(move |mut item| {
+        if count == 0 {
+            return Some(item);
+        }
+        let words = item.text.split_whitespace().count();
+        if words <= count {
+            count -= words;
+            return None;
+        }
+        item.text = drop_prefix_words(&item.text, count).to_owned();
+        count = 0;
+        // The cut is a known bound, unlike an interpolated word time. Keep a
+        // cue wholly inside the overlap when clipping would erase its duration.
+        if item.start_ms < overlap.end_ms && overlap.end_ms < item.end_ms {
+            item.start_ms = overlap.end_ms;
+            item.start_trimmed = true;
+        }
+        Some(item)
     })
 }
 
-fn matching_timed_boundary(
-    left: &[Item],
-    right: &[Item],
+fn boundary_words<'a>(
+    items: Option<&[Item]>,
+    text: &'a str,
+    tail: bool,
+    overlap: Overlap,
+) -> Vec<&'a str> {
+    let words = text.split_whitespace();
+    match (items, tail) {
+        (None, true) => words.rev().take(BOUNDARY_WORDS).collect(),
+        (None, false) => words.take(BOUNDARY_WORDS).collect(),
+        (Some(items), true) => words
+            .rev()
+            .take(BOUNDARY_WORDS)
+            .zip(
+                items
+                    .iter()
+                    .rev()
+                    .take_while(|item| overlap.touches(item))
+                    .flat_map(|item| item.text.split_whitespace().rev()),
+            )
+            .take_while(|(word, segment)| same_word(word, segment))
+            .map(|(word, _)| word)
+            .collect(),
+        (Some(items), false) => words
+            .take(BOUNDARY_WORDS)
+            .zip(
+                items
+                    .iter()
+                    .take_while(|item| overlap.touches(item))
+                    .flat_map(|item| item.text.split_whitespace()),
+            )
+            .take_while(|(word, segment)| same_word(word, segment))
+            .map(|(word, _)| word)
+            .collect(),
+    }
+}
+
+fn matching_boundary(
+    left: Option<&[Item]>,
+    right: Option<&[Item]>,
     left_text: &str,
     right_text: &str,
+    overlap: Overlap,
 ) -> usize {
-    let left: Vec<_> = left
-        .iter()
-        .rev()
-        .flat_map(|item| timed_words(item, true))
-        .take(8)
-        .zip(left_text.split_whitespace().rev())
-        .collect();
-    let right: Vec<_> = right
-        .iter()
-        .flat_map(|item| timed_words(item, false))
-        .take(8)
-        .zip(right_text.split_whitespace())
-        .collect();
-    (1..=left.len().min(right.len()))
+    let left_words = boundary_words(left, left_text, true, overlap);
+    let right_words = boundary_words(right, right_text, false, overlap);
+    let single = left
+        .and_then(|items| items.last())
+        .zip(right.and_then(|items| items.first()))
+        .is_some_and(|(a, b)| {
+            a.start_ms == b.start_ms
+                && a.end_ms == b.end_ms
+                && overlap.start_ms <= a.start_ms
+                && a.end_ms <= overlap.end_ms
+                && a.text.split_whitespace().count() == 1
+                && b.text.split_whitespace().count() == 1
+        });
+    (1..=left_words.len().min(right_words.len()))
         .rev()
         .find(|&count| {
-            left[..count].iter().rev().zip(&right).all(
-                |(&((a, a_start, a_end), a_text), &((b, b_start, b_end), b_text))| {
-                    a_start < b_end
-                        && b_start < a_end
-                        && same_word(a, b)
-                        && same_word(a, a_text)
-                        && same_word(b, b_text)
-                },
-            )
+            let prefix = &right_words[..count];
+            (if count == 1 {
+                single
+            } else {
+                prefix[1..].iter().any(|word| !same_word(prefix[0], word))
+            }) && left_words[..count]
+                .iter()
+                .rev()
+                .zip(prefix)
+                .all(|(a, b)| same_word(a, b))
         })
         .unwrap_or(0)
 }
@@ -317,20 +373,6 @@ fn drop_prefix_words(text: &str, count: usize) -> &str {
     text.split_whitespace().nth(count).map_or("", |word| {
         &text[word.as_ptr() as usize - text.as_ptr() as usize..]
     })
-}
-
-fn trim_duplicate_prefix<'a>(left: &str, right: &'a str, minimum: usize, limit: usize) -> &'a str {
-    let left: Vec<_> = left.split_whitespace().collect();
-    let right_words: Vec<_> = right.split_whitespace().take(9).collect();
-    let matches = (minimum..=left.len().min(right_words.len()).min(limit).min(8))
-        .rev()
-        .find(|&count| {
-            left[left.len() - count..]
-                .iter()
-                .zip(&right_words[..count])
-                .all(|(a, b)| same_word(a, b))
-        });
-    drop_prefix_words(right, matches.unwrap_or(0))
 }
 
 #[cfg(test)]
@@ -442,86 +484,156 @@ mod tests {
     }
 
     #[test]
-    fn overlap_removes_only_matching_boundary_words() {
-        assert_eq!(
-            trim_duplicate_prefix("one two Three!", "two three. four", 2, 8),
-            "four"
-        );
-        assert_eq!(
-            trim_duplicate_prefix("one two", "two three", 2, 8),
-            "two three"
-        );
-    }
-
-    #[test]
-    fn overlap_preserves_separate_timed_repetitions() {
-        let a = stored("thank you", None, vec![seg(0.5, 1.0, "thank you")]);
-        let b = stored("thank you", None, vec![seg(0.5, 1.0, "thank you")]);
-        let m = merge(&[
-            ChunkIn {
-                index: 0,
-                start_sample: 0,
-                end_sample: 32_000,
-                result: &a,
+    fn overlap_stitches_text_and_timeline_together() {
+        struct Case {
+            name: &'static str,
+            left: Stored,
+            right: Stored,
+            right_start: u64,
+            transcript: &'static str,
+            right_cues: &'static [(&'static str, i64, &'static str)],
+        }
+        let cases = [
+            Case {
+                name: "no shared audio",
+                left: stored("thank you", None, vec![seg(1.7, 2.0, "thank you")]),
+                right: stored("thank you", None, vec![seg(0.0, 0.3, "thank you")]),
+                right_start: 32_000,
+                transcript: "thank you\n\nthank you",
+                right_cues: &[("thank you", 2_000, "native")],
             },
-            ChunkIn {
-                index: 1,
-                start_sample: 16_000,
-                end_sample: 48_000,
-                result: &b,
+            Case {
+                name: "separate utterances despite shared audio",
+                left: stored("thank you", None, vec![seg(0.5, 1.0, "thank you")]),
+                right: stored("thank you", None, vec![seg(0.6, 1.0, "thank you")]),
+                right_start: 24_000,
+                transcript: "thank you\n\nthank you",
+                right_cues: &[("thank you", 2_100, "native")],
             },
-        ]);
-        assert_eq!(m.transcript.text, "thank you\n\nthank you");
-        assert_eq!(m.timeline.len(), 2);
-    }
-
-    #[test]
-    fn timed_overlap_is_trimmed_across_different_segment_splits() {
-        let a = stored("one two three", None, vec![seg(0.5, 2.0, "one two three")]);
-        let b = stored(
-            "Two, three four",
-            None,
-            vec![seg(0.0, 0.5, "Two,"), seg(0.5, 1.5, "three four")],
-        );
-        let m = merge(&[
-            ChunkIn {
-                index: 0,
-                start_sample: 0,
-                end_sample: 32_000,
-                result: &a,
+            Case {
+                name: "different segment grouping with punctuation and case",
+                left: stored(
+                    "one two Three!",
+                    None,
+                    vec![seg(0.5, 2.0, "one two Three!")],
+                ),
+                right: stored(
+                    "Two, three. four",
+                    None,
+                    vec![seg(0.0, 0.25, "Two,"), seg(0.25, 1.5, "three. four")],
+                ),
+                right_start: 24_000,
+                transcript: "one two Three!\n\nfour",
+                right_cues: &[("four", 2_000, "normalized")],
             },
-            ChunkIn {
-                index: 1,
-                start_sample: 16_000,
-                end_sample: 48_000,
-                result: &b,
+            Case {
+                name: "ambiguous repeated single word",
+                left: stored("late yes", None, vec![seg(0.7, 2.0, "late yes")]),
+                right: stored("yes next", None, vec![seg(0.0, 1.0, "yes next")]),
+                right_start: 24_000,
+                transcript: "late yes\n\nyes next",
+                right_cues: &[("yes next", 1_500, "native")],
             },
-        ]);
-        assert_eq!(m.transcript.text, "one two three\n\nfour");
-        assert_eq!(m.timeline.len(), 2);
-        assert_eq!(m.timeline[1]["text"], "four");
-    }
-
-    #[test]
-    fn untimed_gap_uses_the_same_trim_as_the_transcript() {
-        let a = stored("one two three", None, vec![seg(0.5, 2.0, "one two three")]);
-        let b = stored("two three four", None, vec![]);
-        let m = merge(&[
-            ChunkIn {
-                index: 0,
-                start_sample: 0,
-                end_sample: 32_000,
-                result: &a,
+            Case {
+                name: "exact shared single word with word-level bounds",
+                left: stored(
+                    "one two",
+                    None,
+                    vec![seg(0.5, 1.0, "one"), seg(1.75, 2.0, "two")],
+                ),
+                right: stored(
+                    "two three",
+                    None,
+                    vec![seg(0.25, 0.5, "two"), seg(0.5, 0.8, "three")],
+                ),
+                right_start: 24_000,
+                transcript: "one two\n\nthree",
+                right_cues: &[("three", 2_000, "native")],
             },
-            ChunkIn {
-                index: 1,
-                start_sample: 16_000,
-                end_sample: 48_000,
-                result: &b,
+            Case {
+                name: "same phrase with disjoint timestamp estimates in shared audio",
+                left: stored("same phrase", None, vec![seg(1.50, 1.70, "same phrase")]),
+                right: stored(
+                    "same phrase next",
+                    None,
+                    vec![seg(0.27, 0.45, "same phrase"), seg(0.55, 0.8, "next")],
+                ),
+                right_start: 24_000,
+                transcript: "same phrase\n\nnext",
+                right_cues: &[("next", 2_050, "native")],
             },
-        ]);
-        assert_eq!(m.transcript.text, "one two three\n\nfour");
-        assert_eq!(m.timeline[1]["text"], "four");
-        assert_eq!(m.timeline[1]["timestamp_source"], "missing");
+            Case {
+                name: "retained subtitle matches a separate earlier cue",
+                left: stored(
+                    "go right now",
+                    None,
+                    vec![seg(1.55, 1.62, "go"), seg(1.62, 1.95, "right now")],
+                ),
+                right: stored("right now go", None, vec![seg(0.0, 1.0, "right now go")]),
+                right_start: 24_000,
+                transcript: "go right now\n\ngo",
+                right_cues: &[("go", 2_000, "normalized")],
+            },
+            Case {
+                name: "retained subtitle wholly in overlap is not collapsed",
+                left: stored("right now", None, vec![seg(1.5, 1.8, "right now")]),
+                right: stored("right now go", None, vec![seg(0.1, 0.45, "right now go")]),
+                right_start: 24_000,
+                transcript: "right now\n\ngo",
+                right_cues: &[("go", 1_600, "native")],
+            },
+            Case {
+                name: "untimed gap uses identical trim and original chunk bounds",
+                left: stored("one two three", None, vec![seg(0.5, 2.0, "one two three")]),
+                right: stored("two three four", None, vec![]),
+                right_start: 24_000,
+                transcript: "one two three\n\nfour",
+                right_cues: &[("four", 1_500, "missing")],
+            },
+            Case {
+                name: "untimed single word is insufficient",
+                left: stored("one two", None, vec![seg(0.5, 2.0, "one two")]),
+                right: stored("two three", None, vec![]),
+                right_start: 24_000,
+                transcript: "one two\n\ntwo three",
+                right_cues: &[("two three", 1_500, "missing")],
+            },
+        ];
+        for case in cases {
+            let merged = merge(&[
+                ChunkIn {
+                    index: 0,
+                    start_sample: 0,
+                    end_sample: 32_000,
+                    result: &case.left,
+                },
+                ChunkIn {
+                    index: 1,
+                    start_sample: case.right_start,
+                    end_sample: case.right_start + 32_000,
+                    result: &case.right,
+                },
+            ]);
+            assert_eq!(merged.transcript.text, case.transcript, "{}", case.name);
+            assert_eq!(
+                merged.timeline.len(),
+                case.left.segments.len() + case.right_cues.len(),
+                "{}",
+                case.name
+            );
+            let right: Vec<_> = merged
+                .timeline
+                .iter()
+                .filter(|cue| cue["chunk_index"] == 1)
+                .map(|cue| {
+                    (
+                        cue["text"].as_str().unwrap(),
+                        cue["start_ms"].as_i64().unwrap(),
+                        cue["timestamp_source"].as_str().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(right, case.right_cues, "{}", case.name);
+        }
     }
 }

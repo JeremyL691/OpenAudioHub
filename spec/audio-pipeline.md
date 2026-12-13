@@ -455,11 +455,19 @@ usable times, only the plain transcript is saved.
 
 When any usable times are available:
 
-- Items from all chunks are sorted by start, then end. Exact repeated segment text at
-  intersecting times across overlapping chunks is removed. Matching word sequences
-  at overlapped plain-text boundaries can also be removed.
+- Deduplication only runs when adjacent chunks share a planned audio window. The
+  longest matching word sequence at the first chunk's tail and second chunk's head
+  is removed from the second chunk, in both the text and the timeline. Timed
+  candidates must be in segments touching the overlap window (with a 50 ms
+  tolerance); words within a segment are not assigned individual times. A match
+  needs at least two distinct words unless both chunks' segment bounds identify
+  exactly the same single word inside the window.
+- Items from all chunks are sorted by start, then end. If a partially trimmed cue
+  extends beyond the overlap, its start is clipped to the overlap end and marked
+  normalized. Cues ending inside the overlap keep their timing rather than being
+  collapsed or discarded. Untimed rows keep their original audio bounds.
 - Each item has `start_ms`, `end_ms`, `text`, `timestamp_source` (`native`, or
-  `normalized` when that item's end was corrected), `chunk_index`, and optionally
+  `normalized` when that item's bounds were corrected), `chunk_index`, and optionally
   `speaker_id` and `timestamp_correction`.
 - `timestamp_correction` is `{ reason: "chunk_end_guard", original_end_ms, normalized_end_ms,
   chunk_index }`.
