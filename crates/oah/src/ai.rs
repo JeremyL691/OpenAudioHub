@@ -183,37 +183,42 @@ pub async fn gemini_client_for(url: &str, allow_local: bool) -> Result<reqwest::
 /// before issuing outbound requests.
 pub fn validate_runtime_provider(provider: &Provider) -> Result<(), AiError> {
     let base = provider.base_url.trim();
-    if base.is_empty() {
-        return Err(AiError {
-            code: "INVALID_INPUT",
-            message: "Provider base URL is required.".into(),
-            retryable: false,
-            http_status: None,
-            retry_after_ms: None,
-        });
-    }
-    let parsed = reqwest::Url::parse(base).map_err(|_| AiError {
-        code: "INVALID_INPUT",
-        message: "Provider base URL is invalid.".into(),
-        retryable: false,
-        http_status: None,
-        retry_after_ms: None,
-    })?;
-    if !matches!(parsed.scheme(), "http" | "https")
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.host_str().is_none()
-    {
-        return Err(AiError {
+    let effective_base = if provider.name == "Google Gemini" {
+        gemini_base_url(base, provider.allow_local_base)?
+    } else {
+        if base.is_empty() {
+            return Err(AiError {
+                code: "INVALID_INPUT",
+                message: "Provider base URL is required.".into(),
+                retryable: false,
+                http_status: None,
+                retry_after_ms: None,
+            });
+        }
+        let parsed = reqwest::Url::parse(base).map_err(|_| AiError {
             code: "INVALID_INPUT",
             message: "Provider base URL is invalid.".into(),
             retryable: false,
             http_status: None,
             retry_after_ms: None,
-        });
-    }
+        })?;
+        if !matches!(parsed.scheme(), "http" | "https")
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.host_str().is_none()
+        {
+            return Err(AiError {
+                code: "INVALID_INPUT",
+                message: "Provider base URL is invalid.".into(),
+                retryable: false,
+                http_status: None,
+                retry_after_ms: None,
+            });
+        }
+        base.to_owned()
+    };
     if provider.api_key.trim().is_empty()
-        && !allows_empty_key(&provider.name, base, provider.allow_local_base)
+        && !allows_empty_key(&provider.name, &effective_base, provider.allow_local_base)
     {
         return Err(AiError {
             code: "AI_AUTH_FAILED",
@@ -628,7 +633,7 @@ impl Provider {
             row.base_url
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
-                .unwrap_or_default()
+                .unwrap_or_else(|| GEMINI_BASE.to_owned())
         } else {
             base_url(row.base_url, preset)
         };
@@ -2126,5 +2131,38 @@ mod tests {
         assert_eq!(err.retry_after_ms, Some(42_000));
         assert_ne!(err.code, "AI_EMPTY_RESPONSE");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn default_gemini_provider_row_resolves_official_endpoint_and_validates() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(
+            crate::config::Config::for_tests(dir.path()),
+            crate::db::open_memory().await.unwrap(),
+        );
+        sqlx::query(
+            "INSERT INTO users (id, email, created_at, updated_at) VALUES ('u', 'u@test', 0, 0)",
+        )
+        .execute(&state.db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO api_credentials (id, user_id, provider, api_key, base_url, is_default_transcription, is_default_enhancement, created_at, updated_at)
+             VALUES ('gem-default', 'u', 'Google Gemini', ?, NULL, 1, 1, 0, 0)",
+        )
+        .bind(state.config.field_key.encrypt("gem-secret"))
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+        let loaded = provider_by_id(&state, "u", "gem-default")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.base_url, GEMINI_BASE);
+        assert!(validate_runtime_provider(&loaded).is_ok());
+
+        let blank_default = provider("Google Gemini", "", Some("gemini-2.5-flash"));
+        assert!(validate_runtime_provider(&blank_default).is_ok());
     }
 }
