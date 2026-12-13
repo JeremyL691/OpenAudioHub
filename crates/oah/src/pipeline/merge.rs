@@ -119,13 +119,13 @@ pub fn merge(chunks: &[ChunkIn]) -> Merged {
     for (index, chunk) in chunks.iter().enumerate() {
         let found = chunk_items(chunk);
         let mut text = chunk.result.text.trim();
+        let mut timed_trim = 0;
         if index > 0 && chunk.start_sample < chunks[index - 1].end_sample {
             let previous = chunks[index - 1].result.text.trim();
             match (&previous_boundary, &found) {
                 (Some(left), Some(right)) => {
-                    if let Some(count) = matching_timed_boundary(left, right) {
-                        text = trim_duplicate_prefix(previous, text, count, count);
-                    }
+                    timed_trim = matching_timed_boundary(left, right, previous, text);
+                    text = drop_prefix_words(text, timed_trim);
                 }
                 _ => text = trim_duplicate_prefix(previous, text, 2, 8),
             }
@@ -139,7 +139,16 @@ pub fn merge(chunks: &[ChunkIn]) -> Merged {
         match found {
             Some(found) => {
                 let chunk_start_ms = ms_round(chunk.start_sample as f64 / SAMPLE_RATE * 1000.0);
-                for item in found {
+                for mut item in found {
+                    if timed_trim > 0 {
+                        let words = item.text.split_whitespace().count();
+                        if words <= timed_trim {
+                            timed_trim -= words;
+                            continue;
+                        }
+                        item.text = drop_prefix_words(&item.text, timed_trim).to_owned();
+                        timed_trim = 0;
+                    }
                     let duplicated = items
                         .iter()
                         .rev()
@@ -243,20 +252,70 @@ pub fn merge(chunks: &[ChunkIn]) -> Merged {
     }
 }
 
-fn matching_timed_boundary(left: &[Item], right: &[Item]) -> Option<usize> {
-    (1..=left.len().min(right.len())).rev().find_map(|count| {
-        let suffix = &left[left.len() - count..];
-        let words = suffix
-            .iter()
-            .map(|i| i.text.split_whitespace().count())
-            .sum();
-        (words <= 8
-            && suffix.iter().zip(right).all(|(a, b)| {
-                a.start_ms < b.end_ms
-                    && b.start_ms < a.end_ms
-                    && a.text.trim().eq_ignore_ascii_case(b.text.trim())
-            }))
-        .then_some(words)
+fn timed_words(item: &Item, reverse: bool) -> impl Iterator<Item = (&str, i64, i64)> {
+    let mut words = item.text.split_whitespace();
+    let count = words.clone().count() as i64;
+    let duration = item.end_ms - item.start_ms;
+    // Within a segment, estimate word intervals only for matching; emitted timestamps
+    // remain the provider's segment bounds.
+    let time = move |index: i64| item.start_ms + duration * index / count;
+    (0..count).map(move |index| {
+        let (word, index) = if reverse {
+            (words.next_back().unwrap(), count - index - 1)
+        } else {
+            (words.next().unwrap(), index)
+        };
+        (word, time(index), time(index + 1))
+    })
+}
+
+fn matching_timed_boundary(
+    left: &[Item],
+    right: &[Item],
+    left_text: &str,
+    right_text: &str,
+) -> usize {
+    let left: Vec<_> = left
+        .iter()
+        .rev()
+        .flat_map(|item| timed_words(item, true))
+        .take(8)
+        .zip(left_text.split_whitespace().rev())
+        .collect();
+    let right: Vec<_> = right
+        .iter()
+        .flat_map(|item| timed_words(item, false))
+        .take(8)
+        .zip(right_text.split_whitespace())
+        .collect();
+    (1..=left.len().min(right.len()))
+        .rev()
+        .find(|&count| {
+            left[..count].iter().rev().zip(&right).all(
+                |(&((a, a_start, a_end), a_text), &((b, b_start, b_end), b_text))| {
+                    a_start < b_end
+                        && b_start < a_end
+                        && same_word(a, b)
+                        && same_word(a, a_text)
+                        && same_word(b, b_text)
+                },
+            )
+        })
+        .unwrap_or(0)
+}
+
+fn same_word(left: &str, right: &str) -> bool {
+    let trim = |c: char| c.is_ascii_punctuation();
+    let left = left.trim_matches(trim);
+    !left.is_empty() && left.eq_ignore_ascii_case(right.trim_matches(trim))
+}
+
+fn drop_prefix_words(text: &str, count: usize) -> &str {
+    if count == 0 {
+        return text;
+    }
+    text.split_whitespace().nth(count).map_or("", |word| {
+        &text[word.as_ptr() as usize - text.as_ptr() as usize..]
     })
 }
 
@@ -269,20 +328,9 @@ fn trim_duplicate_prefix<'a>(left: &str, right: &'a str, minimum: usize, limit: 
             left[left.len() - count..]
                 .iter()
                 .zip(&right_words[..count])
-                .all(|(a, b)| {
-                    let trim = |c: char| c.is_ascii_punctuation();
-                    let a = a.trim_matches(trim);
-                    !a.is_empty() && a.eq_ignore_ascii_case(b.trim_matches(trim))
-                })
+                .all(|(a, b)| same_word(a, b))
         });
-    match matches {
-        Some(count) if count < right_words.len() => {
-            let offset = right_words[count].as_ptr() as usize - right.as_ptr() as usize;
-            &right[offset..]
-        }
-        Some(_) => "",
-        None => right,
-    }
+    drop_prefix_words(right, matches.unwrap_or(0))
 }
 
 #[cfg(test)]
@@ -425,6 +473,33 @@ mod tests {
         ]);
         assert_eq!(m.transcript.text, "thank you\n\nthank you");
         assert_eq!(m.timeline.len(), 2);
+    }
+
+    #[test]
+    fn timed_overlap_is_trimmed_across_different_segment_splits() {
+        let a = stored("one two three", None, vec![seg(0.5, 2.0, "one two three")]);
+        let b = stored(
+            "Two, three four",
+            None,
+            vec![seg(0.0, 0.5, "Two,"), seg(0.5, 1.5, "three four")],
+        );
+        let m = merge(&[
+            ChunkIn {
+                index: 0,
+                start_sample: 0,
+                end_sample: 32_000,
+                result: &a,
+            },
+            ChunkIn {
+                index: 1,
+                start_sample: 16_000,
+                end_sample: 48_000,
+                result: &b,
+            },
+        ]);
+        assert_eq!(m.transcript.text, "one two three\n\nfour");
+        assert_eq!(m.timeline.len(), 2);
+        assert_eq!(m.timeline[1]["text"], "four");
     }
 
     #[test]
